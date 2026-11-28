@@ -321,14 +321,20 @@ async def test_git_diff_handler(harness, git_repo):
 
 @pytest.mark.asyncio
 async def test_git_commit_handler(harness, git_repo):
+    from developer.git_client import GitClient
+    from khonliang_reviewer.review_integrity import AuthorTrailer, extract_author_trailers
+
+    author = AuthorTrailer("model", "omp/1", "openai/gpt")
     (git_repo / "b.txt").write_text("new\n")
     import subprocess as _sub
     _sub.run(["git", "add", "b.txt"], cwd=str(git_repo), check=True)
     result = await harness.call("git_commit", {
         "cwd": str(git_repo), "message": "add b",
+        "authors": [author.format()],
     })
     assert result["message"] == "add b"
     assert result["sha"]
+    assert extract_author_trailers(GitClient(git_repo).show(result["sha"]).full_message) == (author,)
 
 
 @pytest.mark.asyncio
@@ -509,6 +515,8 @@ async def test_git_commit_handler_refuses_branch_hint_mismatch(harness, git_repo
 async def test_git_pr_commit_push_handler_happy_path(harness, git_repo, monkeypatch):
     import subprocess as _sub
     from git.cmd import Git as _GitCmd
+    from developer.git_client import GitClient
+    from khonliang_reviewer.review_integrity import AuthorTrailer, extract_author_trailers
 
     _sub.run(["git", "checkout", "-b", "feat/x"], cwd=str(git_repo), check=True,
              stdout=_sub.DEVNULL, stderr=_sub.DEVNULL)
@@ -527,8 +535,12 @@ async def test_git_pr_commit_push_handler_happy_path(harness, git_repo, monkeypa
         "message": "add y",
         "paths": "y.txt",
         "set_upstream": True,
+        "authors": [{"kind": "model", "model": "openai/gpt", "client": "omp/1"}],
     })
     assert result["commit"]["message"] == "add y"
+    assert extract_author_trailers(GitClient(git_repo).show(result["commit"]["sha"]).full_message) == (
+        AuthorTrailer("model", "omp/1", "openai/gpt"),
+    )
     assert result["push"]["branch"] == "feat/x"
     assert push_calls == [("-u", "origin", "feat/x")]
 
@@ -641,11 +653,13 @@ async def test_maybe_update_pr_handler_delegates_to_pr_review_loop(harness, monk
 
     result = await harness.call("maybe_update_pr", {
         "cwd": "/tmp/somewhere", "branch": "feat/x", "commit_message": "msg",
+        "authors": [{"kind": "model", "model": "openai/gpt", "client": "omp/1"}],
     })
     assert result["pr_number"] == 9
     assert calls["cwd"] == "/tmp/somewhere"
     assert calls["branch"] == "feat/x"
     assert calls["kwargs"]["commit_message"] == "msg"
+    assert calls["kwargs"]["authors"] == [{"kind": "model", "model": "openai/gpt", "client": "omp/1"}]
     assert calls["kwargs"]["auto_request_review"] is True
 
 
@@ -694,6 +708,7 @@ async def test_merge_pr_handler_delegates_and_passes_fr_sync_hook(harness, monke
     # watcher uses for merge-observed FR syncing — not a second,
     # divergent mechanism.
     assert calls["kwargs"]["on_merged"] == harness.agent._sync_fr_status_on_merge
+    assert calls["kwargs"]["gate_config"].mode == "advisory"
 
 
 @pytest.mark.asyncio

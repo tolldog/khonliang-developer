@@ -116,21 +116,25 @@ def test_pr_readiness_dataclass_roundtrip():
     from developer.github_client import GithubPRReadiness
 
     r = GithubPRReadiness(
-        state="ready_admin_merge_policy_blocked",
-        recommended_action="admin_merge_if_operator_approves",
-        copilot_verdict="clear",
+        state="blocked_branch_policy",
+        recommended_action="satisfy_branch_policy",
         latest_copilot_comment="no additional blocking issues in b348b3f",
         actionable_comments=0,
-        review_decision="unknown",
         merge_state="blocked",
         head_ref="feat/x",
         head_sha="b348b3f",
         url="https://github.com/o/n/pull/1",
+        review_gate={"admitted": False, "mode": "advisory", "reasons": ["need_receipt"]},
     )
-    assert r.state == "ready_admin_merge_policy_blocked"
+    assert r.state == "blocked_branch_policy"
+    assert not r.review_gate["admitted"]
 
 
 # -- typed merge errors --
+
+HEAD = "b348b3f" + "0" * 33
+BASE = "b" * 40
+
 
 class _FakeResponse:
     def __init__(self, status_code: int):
@@ -165,7 +169,7 @@ async def test_merge_pr_raises_merge_blocked_on_405():
     c = GithubClient(token="t")
     _install_merge_stub(c, _FakeHttpError(405))
     with pytest.raises(GithubMergeBlockedError, match="branch protection"):
-        await c.merge_pr("o/n", 1)
+        await c.merge_pr("o/n", 1, expected_head_sha=HEAD)
 
 
 @pytest.mark.asyncio
@@ -174,8 +178,8 @@ async def test_merge_pr_raises_merge_conflict_on_409():
 
     c = GithubClient(token="t")
     _install_merge_stub(c, _FakeHttpError(409))
-    with pytest.raises(GithubMergeConflictError, match="conflicts or base has moved"):
-        await c.merge_pr("o/n", 1)
+    with pytest.raises(GithubMergeConflictError, match="conflicts or the revision has moved"):
+        await c.merge_pr("o/n", 1, expected_head_sha=HEAD)
 
 
 @pytest.mark.asyncio
@@ -183,7 +187,7 @@ async def test_merge_pr_wraps_other_errors_as_client_error():
     c = GithubClient(token="t")
     _install_merge_stub(c, _FakeHttpError(500))
     with pytest.raises(GithubClientError):
-        await c.merge_pr("o/n", 1)
+        await c.merge_pr("o/n", 1, expected_head_sha=HEAD)
 
 
 # -- API normalization tests ------------------------------------------------
@@ -192,8 +196,10 @@ async def test_merge_pr_wraps_other_errors_as_client_error():
 
 
 class _FakeUser:
-    def __init__(self, login="copilot-pull-request-reviewer[bot]"):
+    def __init__(self, login="copilot-pull-request-reviewer[bot]", account_id=42):
         self.login = login
+        self.id = account_id
+        self.type = "Bot" if login.endswith("[bot]") else "User"
 
 
 class _FakeResponse2:
@@ -202,12 +208,14 @@ class _FakeResponse2:
 
 
 class _FakeReview:
-    def __init__(self, id, state, body, submitted_at, user=None):
+    def __init__(self, id, state, body, submitted_at, user=None, commit_id=HEAD):
         self.id = id
         self.state = state
         self.body = body
         self.submitted_at = submitted_at
         self.user = user or _FakeUser()
+        self.commit_id = commit_id
+        self.author_association = "MEMBER"
 
 
 class _FakeReviewComment:
@@ -231,7 +239,7 @@ class _FakeIssueComment:
 class _FakePR:
     def __init__(self, number=42, title="t", state="open", draft=False,
                  mergeable=True, author="tolldog", head="feat/x", base="main",
-                 head_sha="b348b3f1234567890", mergeable_state="blocked",
+                 head_sha=HEAD, mergeable_state="blocked",
                  merged=False, merged_at=None, body=""):
         self.number = number
         self.title = title
@@ -242,7 +250,7 @@ class _FakePR:
         self.mergeable_state = mergeable_state
         self.merged = merged
         self.merged_at = merged_at
-        self.user = _FakeUser(login=author)
+        self.user = _FakeUser(login=author, account_id=1)
 
         class _Ref:
             def __init__(self, ref, sha=""):
@@ -250,7 +258,8 @@ class _FakePR:
                 self.sha = sha
 
         self.head = _Ref(head, head_sha)
-        self.base = _Ref(base)
+        self.base = _Ref(base, BASE)
+        self.base.repo = type("Repo", (), {"id": 100, "full_name": "o/n"})()
         self.html_url = f"https://github.com/o/n/pull/{number}"
 
 
@@ -269,9 +278,14 @@ def _install_fake_gh(client, *, reviews=None, review_comments=None,
             raise raise_on[key]
 
     class _Pulls:
-        async def async_list_reviews(self, **_):
+        async def async_list_reviews(self, **kwargs):
             _maybe_raise("pulls.async_list_reviews")
-            return _FakeResponse2(reviews or [])
+            data = reviews or []
+            if data and isinstance(data[0], list):
+                page = kwargs["page"]
+                assert kwargs["per_page"] == 100
+                return _FakeResponse2(data[page - 1] if page <= len(data) else [])
+            return _FakeResponse2(data)
 
         async def async_list_review_comments(self, **kwargs):
             _maybe_raise("pulls.async_list_review_comments")
@@ -316,9 +330,15 @@ def _install_fake_gh(client, *, reviews=None, review_comments=None,
                 id = create_comment_id if create_comment_id is not None else 9876
             return _FakeResponse2(_Result())
 
+    class _Repos:
+        async def async_compare_commits(self, **_):
+            raise _FakeHttpError(404)
+
+
     class _Rest:
         pulls = _Pulls()
         issues = _Issues()
+        repos = _Repos()
 
     class _Gh:
         rest = _Rest()
@@ -339,6 +359,20 @@ async def test_list_pr_reviews_normalizes_and_drops_pending():
     assert out[0].pr_number == 7
     assert out[0].repo == "o/n"
     assert out[0].reviewer == "copilot-pull-request-reviewer[bot]"
+    assert out[0].reviewer_id == 42
+    assert out[0].reviewer_type == "Bot"
+    assert out[0].commit_id == HEAD
+    assert out[0].submitted_at == "2026-04-13T00:00:00Z"
+
+
+@pytest.mark.asyncio
+async def test_list_pr_reviews_counts_pending_rows_for_pagination_and_keeps_dismissal():
+    c = GithubClient(token="t")
+    first_page = [_FakeReview(i, "PENDING", "", None) for i in range(1, 101)]
+    later_dismissal = _FakeReview(101, "DISMISSED", "", "2026-04-13T00:00:00Z")
+    _install_fake_gh(c, reviews=[first_page, [later_dismissal]])
+    out = await c.list_pr_reviews("o/n", 7)
+    assert [(review.id, review.state) for review in out] == [(101, "DISMISSED")]
 
 
 @pytest.mark.asyncio
@@ -495,6 +529,8 @@ async def test_get_pr_returns_normalized_metadata():
     assert out["head"] == "feat/x"
     assert out["head_sha"].startswith("b348b3f")
     assert out["base"] == "main"
+    assert out["base_sha"] == BASE
+    assert out["repo_id"] == 100
     assert out["html_url"].endswith("/pull/42")
     # Open PR: merged is False, merged_at is None.
     assert out["merged"] is False
@@ -651,7 +687,7 @@ async def test_pr_readiness_terminal_skips_review_fetches():
 
 
 @pytest.mark.asyncio
-async def test_pr_readiness_classifies_policy_blocked_after_copilot_clear():
+async def test_pr_readiness_does_not_bypass_branch_policy_for_copilot_note():
     c = GithubClient(token="t")
     _install_fake_gh(c, pr=_FakePR(mergeable_state="blocked"), issue_comments=[
         _FakeIssueComment(
@@ -661,15 +697,16 @@ async def test_pr_readiness_classifies_policy_blocked_after_copilot_clear():
         )
     ])
     out = await c.pr_readiness("o/n", 42)
-    assert out.state == "ready_admin_merge_policy_blocked"
-    assert out.recommended_action == "admin_merge_if_operator_approves"
-    assert out.copilot_verdict == "clear"
+    assert out.state == "blocked_branch_policy"
+    assert out.recommended_action == "satisfy_branch_policy"
+    assert out.latest_copilot_comment
+    assert not out.review_gate["admitted"]
 
 
 @pytest.mark.asyncio
-async def test_pr_readiness_ignores_stale_copilot_changes_requested_after_clear():
+async def test_pr_readiness_keeps_copilot_formal_blocker_despite_issue_comment():
     c = GithubClient(token="t")
-    _install_fake_gh(c, pr=_FakePR(head_sha="b348b3f1234567890", mergeable_state="blocked"), reviews=[
+    _install_fake_gh(c, pr=_FakePR(mergeable_state="blocked"), reviews=[
         _FakeReview(
             1,
             "CHANGES_REQUESTED",
@@ -685,9 +722,10 @@ async def test_pr_readiness_ignores_stale_copilot_changes_requested_after_clear(
         )
     ])
     out = await c.pr_readiness("o/n", 42)
-    assert out.state == "ready_admin_merge_policy_blocked"
-    assert out.recommended_action == "admin_merge_if_operator_approves"
-    assert out.copilot_verdict == "clear"
+    assert out.state == "blocked_branch_policy"
+    assert out.recommended_action == "satisfy_branch_policy"
+    assert out.latest_copilot_comment
+    assert "changes_requested" in out.review_gate["reasons"]
 
 
 @pytest.mark.asyncio
@@ -736,7 +774,7 @@ async def test_pr_readiness_blocks_unknown_after_copilot_clear():
 
 
 @pytest.mark.asyncio
-async def test_pr_readiness_requires_copilot_rereview_when_clear_is_stale():
+async def test_pr_readiness_leaves_stale_copilot_note_out_of_summary():
     c = GithubClient(token="t")
     _install_fake_gh(c, pr=_FakePR(head_sha="fffffff123"), issue_comments=[
         _FakeIssueComment(
@@ -746,8 +784,8 @@ async def test_pr_readiness_requires_copilot_rereview_when_clear_is_stale():
         )
     ])
     out = await c.pr_readiness("o/n", 42)
-    assert out.state == "needs_copilot_rereview"
-    assert out.copilot_verdict == "pending"
+    assert out.state == "blocked_branch_policy"
+    assert not out.latest_copilot_comment
 
 
 @pytest.mark.asyncio
@@ -761,7 +799,7 @@ async def test_pr_readiness_matches_head_sha_case_insensitively():
         )
     ])
     out = await c.pr_readiness("o/n", 42)
-    assert out.copilot_verdict == "clear"
+    assert out.latest_copilot_comment
 
 
 @pytest.mark.asyncio
@@ -775,7 +813,7 @@ async def test_pr_readiness_matches_full_head_sha_case_insensitively():
         )
     ])
     out = await c.pr_readiness("o/n", 42)
-    assert out.copilot_verdict == "clear"
+    assert out.latest_copilot_comment
 
 
 @pytest.mark.asyncio
@@ -789,7 +827,7 @@ async def test_pr_readiness_does_not_match_sha_inside_longer_hex_token():
         )
     ])
     out = await c.pr_readiness("o/n", 42)
-    assert out.copilot_verdict == "pending"
+    assert not out.latest_copilot_comment
 
 
 @pytest.mark.asyncio
@@ -803,13 +841,15 @@ async def test_pr_readiness_does_not_match_sha_with_hex_suffix():
         )
     ])
     out = await c.pr_readiness("o/n", 42)
-    assert out.copilot_verdict == "pending"
+    assert not out.latest_copilot_comment
 
 
 @pytest.mark.asyncio
 async def test_pr_readiness_keeps_human_changes_requested_even_with_copilot_clear():
     c = GithubClient(token="t")
-    _install_fake_gh(c, pr=_FakePR(head_sha="b348b3f1234567890"), reviews=[
+    from developer.config import ReviewGateConfig
+
+    _install_fake_gh(c, pr=_FakePR(mergeable_state="clean"), reviews=[
         _FakeReview(
             1,
             "CHANGES_REQUESTED",
@@ -824,20 +864,21 @@ async def test_pr_readiness_keeps_human_changes_requested_even_with_copilot_clea
             user=_FakeUser(login="copilot-swe-agent"),
         )
     ])
-    out = await c.pr_readiness("o/n", 42)
+    out = await c.pr_readiness("o/n", 42, gate_config=ReviewGateConfig(mode="blocking"))
     assert out.state == "needs_fixes"
     assert out.recommended_action == "address_changes_requested"
+    assert "changes_requested" in out.review_gate["reasons"]
 
 
 @pytest.mark.asyncio
-async def test_pr_readiness_reports_review_comments_before_clear():
+async def test_pr_readiness_reports_inline_comments_without_treating_them_as_votes():
     c = GithubClient(token="t")
     _install_fake_gh(c, review_comments=[
         _FakeReviewComment(10, "a.py", 5, "please fix"),
     ])
     out = await c.pr_readiness("o/n", 42)
-    assert out.state == "needs_fixes"
-    assert out.recommended_action == "address_review_comments"
+    assert out.state == "blocked_branch_policy"
+    assert out.recommended_action == "satisfy_branch_policy"
     assert out.actionable_comments == 1
 
 
@@ -854,7 +895,7 @@ async def test_pr_readiness_keeps_actionable_comment_count_after_clear():
         )
     ])
     out = await c.pr_readiness("o/n", 42)
-    assert out.state == "ready_admin_merge_policy_blocked"
+    assert out.state == "blocked_branch_policy"
     assert out.actionable_comments == 1
 
 
@@ -879,7 +920,7 @@ async def test_post_pr_comment_returns_id():
 async def test_merge_pr_success_reports_admin_bypass_flag():
     c = GithubClient(token="t")
     _install_fake_gh(c)  # default merge stub returns merged=True
-    out = await c.merge_pr("o/n", 1, admin_bypass=True)
+    out = await c.merge_pr("o/n", 1, expected_head_sha=HEAD, admin_bypass=True)
     assert out["merged"] is True
     assert out["admin_bypass"] is True
     assert out["sha"] == "abc123"
@@ -1031,7 +1072,7 @@ async def test_merge_pr_propagates_cancellation():
     c = GithubClient(token="t")
     _install_fake_gh(c, raise_on={"pulls.async_merge": asyncio.CancelledError()})
     with pytest.raises(asyncio.CancelledError):
-        await c.merge_pr("o/n", 3)
+        await c.merge_pr("o/n", 3, expected_head_sha=HEAD)
 
 
 @pytest.mark.asyncio

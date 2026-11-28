@@ -294,7 +294,7 @@ def _pr_summary(pr_ready: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "state": pr_ready.get("state", ""),
         "recommended_action": pr_ready.get("recommended_action", ""),
-        "copilot_verdict": pr_ready.get("copilot_verdict", ""),
+        "review_gate": pr_ready.get("review_gate", {}),
         "actionable_comments": pr_ready.get("actionable_comments", 0),
         "merge_state": pr_ready.get("merge_state", ""),
         "head_ref": pr_ready.get("head_ref", ""),

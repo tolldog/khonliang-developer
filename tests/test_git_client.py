@@ -406,6 +406,12 @@ def test_stage_and_commit(client, repo_path):
 
     commit = client.commit("feat: add staged.txt")
     assert commit.message == "feat: add staged.txt"
+    from developer import __version__
+    from khonliang_reviewer.review_integrity import AuthorTrailer, extract_author_trailers
+
+    assert extract_author_trailers(client.show(commit.sha).full_message) == (
+        AuthorTrailer("unknown", f"khonliang-developer/{__version__}"),
+    )
     assert client.status().staged == []
 
 
@@ -481,6 +487,36 @@ def test_commit_with_co_authors_appends_trailers(client, repo_path):
         co_authors=["Claude <claude@example.com>"],
     )
     assert "Co-Authored-By: Claude <claude@example.com>" in commit.full_message
+
+
+def test_commit_preserves_existing_author_and_other_trailers(client, repo_path):
+    from khonliang_reviewer.review_integrity import AuthorTrailer, extract_author_trailers
+
+    (repo_path / "provenance.txt").write_text("landed changes\n")
+    client.stage(["provenance.txt"])
+    first = AuthorTrailer("model", "omp/1", "anthropic/claude")
+    second = AuthorTrailer("model", "codex/2", "openai/gpt")
+    commit = client.commit(
+        f"feat: save lineage\n\nDetails.\n\nFixes: #123\n{first.format()}",
+        authors=[first.format(), {"kind": "model", "client": "codex/2", "model": "openai/gpt"}],
+        co_authors=["Reviewer <reviewer@example.com>"],
+    )
+    stored = client.show(commit.sha).full_message
+    assert stored.count(first.format()) == 1
+    assert set(extract_author_trailers(stored)) == {first, second}
+    assert "\n\nFixes: #123\n" in stored
+    assert "\nCo-Authored-By: Reviewer <reviewer@example.com>\n" in stored
+
+
+@pytest.mark.parametrize("authors", [[], "not a list", [{}], [{"kind": "model", "client": "omp/1"}]])
+def test_commit_rejects_invalid_authors_without_creating_commit(client, repo_path, authors):
+    (repo_path / "input.txt").write_text("new\n")
+    client.stage(["input.txt"])
+    head = client.rev_parse("HEAD")
+    with pytest.raises(GitClientError, match="authors"):
+        client.commit("feat: invalid lineage", authors=authors)
+    assert client.rev_parse("HEAD") == head
+    assert client.status().staged == ["input.txt"]
 
 
 # ---------------------------------------------------------------------------

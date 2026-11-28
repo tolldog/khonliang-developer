@@ -121,9 +121,34 @@ for commit-vs-cwd verification, `allow_all=False` for wildcard refusal.
 Pass the opt-in only for the rare cases where bypass is intentional
 (release tagging, intentional bulk add, etc.).
 
+Pass `authors` to Developer's commit skills (`git_commit`,
+`git_pr_commit_push`, `maybe_update_pr`) for each material contributor to
+the landed changes: use `Khonliang-Author-v1` trailer strings or
+`{kind, model, client}` objects, with `provider/model-id` for models and
+`client/version` for every entry. Omission records `kind=unknown`; never
+infer provenance from a Git or GitHub identity.
+
 When bash is unavoidable, always pin the cwd in the same invocation:
 `cd /abs/path && git ...`. Never compose a chained pipeline that relies on
 the ambient shell cwd.
+
+## Review and merge
+
+Request `reviewer.review_pr` on the current PR revision. Only the configured
+Reviewer GitHub App can supply model clearance, as a receipt inside a
+submitted `COMMENTED` review. Copilot comments and inline findings are advisory.
+Formal votes from eligible GitHub members, owners, collaborators, and
+the Copilot review bot are distinct from issue-thread comments.
+Check `pr_ready.review_gate` and use `merge_pr`, which checks admission again
+and pins its REST merge to that head. `review_gate.mode` defaults to `advisory`;
+set `blocking` globally or via `repo_overrides` to enforce it. Configure
+`receipt_issuers` with App bot logins and account IDs, and point Developer and
+Reviewer at the same `review_integrity.policy_path` (see the config examples).
+Neither gate mode bypasses GitHub branch policy. Refresh and review again
+when the revision changes; don't use admin merge to bypass missing evidence.
+The REST merge atomically checks the head SHA only; checking the base and
+formal reviews is a preflight, not a substitute for a protected branch or
+a merge queue that validates the actual candidate.
 
 ## MCP tool response convention
 

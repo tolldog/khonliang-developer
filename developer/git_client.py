@@ -25,9 +25,54 @@ import logging
 import os.path
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import Any, Optional
 
+from khonliang_reviewer.review_integrity import AuthorTrailer, extract_author_trailers
+
+from developer import __version__
+
 logger = logging.getLogger(__name__)
+
+AuthorInputs = list[str | dict[str, str]]
+
+
+def _author_trailers(authors: AuthorInputs | None) -> tuple[AuthorTrailer, ...]:
+    if authors is None:
+        return (AuthorTrailer("unknown", f"khonliang-developer/{__version__}"),)
+    if not isinstance(authors, list) or not authors:
+        raise GitClientError("authors must be a nonempty list of author trailers")
+    try:
+        return tuple(
+            AuthorTrailer.parse(entry) if isinstance(entry, str) else AuthorTrailer(**entry)
+            for entry in authors
+        )
+    except (TypeError, ValueError) as exc:
+        raise GitClientError(f"invalid authors: {exc}") from exc
+
+
+def _commit_message(repo, message: str, authors: AuthorInputs | None,
+                    co_authors: list[str] | None) -> str:
+    try:
+        expected = {*extract_author_trailers(message), *_author_trailers(authors)}
+        trailers = [f"Co-Authored-By: {co}" for co in co_authors or ()]
+        trailers.extend(sorted(entry.format() for entry in expected))
+        args = [arg for trailer in trailers for arg in ("--trailer", trailer)]
+        with TemporaryFile() as stream:
+            stream.write(message.rstrip().encode("utf-8"))
+            stream.write(b"\n")
+            stream.seek(0)
+            result = repo.git.interpret_trailers(
+                "--no-divider", "--where=end", "--if-exists=addIfDifferent",
+                "--if-missing=add", *args, istream=stream,
+            )
+        if set(extract_author_trailers(result)) != expected:
+            raise ValueError("could not preserve the author trailer block")
+        return result
+    except GitClientError:
+        raise
+    except Exception as exc:
+        raise GitClientError(f"could not write commit trailers: {exc}") from exc
 
 
 def _is_wildcard_pathspec(p: str) -> bool:
@@ -665,6 +710,7 @@ class GitClient:
         self, message: str, *,
         author: Optional[str] = None,
         co_authors: Optional[list[str]] = None,
+        authors: AuthorInputs | None = None,
         amend: bool = False,
         branch_hint: str = "",
     ) -> GitCommit:
@@ -672,6 +718,7 @@ class GitClient:
 
         ``co_authors`` is a list of ``Name <email>`` strings appended as
         ``Co-Authored-By:`` trailers.
+        ``authors`` describes the landed contributions, defaulting to unknown.
 
         ``amend=True`` rewrites the previous commit — destructive if that
         commit is already pushed. Logged at INFO.
@@ -710,11 +757,7 @@ class GitClient:
             if not has_staged:
                 raise GitClientError("no staged changes to commit")
 
-        full_message = message.rstrip()
-        if co_authors:
-            full_message += "\n"
-            for co in co_authors:
-                full_message += f"\nCo-Authored-By: {co}"
+        full_message = _commit_message(repo, message, authors, co_authors)
 
         try:
             if amend:
@@ -876,6 +919,7 @@ class GitClient:
         self, branch: str, message: str, paths: list[str], *,
         remote: str = "origin",
         co_authors: Optional[list[str]] = None,
+        authors: AuthorInputs | None = None,
         set_upstream: bool = False,
     ) -> dict[str, Any]:
         """Stage explicit ``paths``, commit with ``message``, push.
@@ -928,6 +972,7 @@ class GitClient:
                 f"cwd is on {current!r}. Switch branches or correct "
                 f"the call so the commit lands where the message says."
             )
+        _author_trailers(authors)
         repo = self._get_repo()
         root = Path(repo.working_tree_dir or self.cwd)
         requested = {
@@ -961,6 +1006,7 @@ class GitClient:
         commit = self.commit(
             message,
             co_authors=co_authors,
+            authors=authors,
             branch_hint=branch,
         )
         push = self.push(

@@ -174,11 +174,16 @@ class _FakeGithubClient:
 async def test_maybe_update_pr_creates_pr_and_requests_review_for_dirty_repo(
     git_repo, no_op_push,
 ):
+    from developer.git_client import GitClient
+    from khonliang_reviewer.review_integrity import AuthorTrailer, extract_author_trailers
+
+    author = AuthorTrailer("model", "omp/1", "anthropic/claude")
     (git_repo / "a.txt").write_text("second\n")
     fake_gh = _FakeGithubClient(existing_pr=None)
 
     result = await maybe_update_pr(
         str(git_repo), "feat/x", github_client=fake_gh,
+        authors=[author.format()],
     )
 
     assert result["created"] is True
@@ -188,6 +193,7 @@ async def test_maybe_update_pr_creates_pr_and_requests_review_for_dirty_repo(
     assert result["review_requested"] is True
     assert fake_gh.create_calls[0]["head"] == "feat/x"
     assert fake_gh.request_calls == [("tolldog/khonliang-developer", 101)]
+    assert extract_author_trailers(GitClient(git_repo).show("HEAD").full_message) == (author,)
 
 
 @pytest.mark.asyncio
@@ -415,6 +421,8 @@ class _FakeGithubClientForMerge:
         self._pr = {
             "title": title, "head": head, "body": body,
             "head_repo": head_repo, "base_repo": base_repo,
+            "state": "open", "head_sha": "a" * 40, "base_sha": "b" * 40,
+            "repo_id": 100, "author": "dev", "author_id": 1,
         }
         self._merge_result = {"merged": merged, "sha": sha}
         self._merged_at = merged_at
@@ -432,8 +440,14 @@ class _FakeGithubClientForMerge:
             pr["merged_at"] = self._merged_at
         return pr
 
-    async def merge_pr(self, repo, pr_number, *, method="squash"):
-        self.merge_calls.append((repo, pr_number, method))
+    async def list_pr_reviews(self, repo, pr_number):
+        return []
+
+    async def compare_commit_messages(self, repo, base_sha, head_sha):
+        return base_sha, {head_sha: "feat: work"}
+
+    async def merge_pr(self, repo, pr_number, *, method="squash", expected_head_sha, **commit):
+        self.merge_calls.append((repo, pr_number, method, expected_head_sha))
         return dict(self._merge_result)
 
     async def delete_branch(self, repo, branch):
@@ -459,7 +473,7 @@ async def test_merge_pr_and_sync_happy_path_deletes_branch_and_fires_hook():
     assert result["branch"] == "feat/x"
     assert result["branch_deleted"] is True
     assert result["note"] == ""
-    assert fake_gh.merge_calls == [("tolldog/khonliang-developer", 84, "squash")]
+    assert fake_gh.merge_calls == [("tolldog/khonliang-developer", 84, "squash", "a" * 40)]
     assert fake_gh.delete_calls == [("tolldog/khonliang-developer", "feat/x")]
     assert on_merged_calls == [
         ("tolldog/khonliang-developer", 84, "fr_developer_1234abcd: thing")
@@ -502,7 +516,7 @@ async def test_merge_pr_and_sync_refetches_real_merged_at_for_on_merged():
     )
 
     assert received["merged_at"] == "2026-05-01T00:00:00Z"
-    assert fake_gh.get_pr_calls == 2
+    assert fake_gh.get_pr_calls == 3
 
 
 @pytest.mark.asyncio
@@ -549,7 +563,7 @@ async def test_merge_pr_and_sync_skips_branch_delete_for_fork_pr():
 
     # Merge itself still happens — only branch deletion is skipped.
     assert result["merged"] is True
-    assert fake_gh.merge_calls == [("tolldog/khonliang-developer", 84, "squash")]
+    assert fake_gh.merge_calls == [("tolldog/khonliang-developer", 84, "squash", "a" * 40)]
     assert result["branch_deleted"] is False
     assert result["note"] == "fork_pr_unsupported"
     assert fake_gh.delete_calls == []

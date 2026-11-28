@@ -81,6 +81,20 @@ class ResearcherMCPConfig:
 
 
 @dataclass
+class ReviewGateConfig:
+    """Operator-owned review admission settings (not skill inputs)."""
+
+    mode: str = "advisory"
+    repo_overrides: dict[str, str] = field(default_factory=dict)
+    receipt_issuers: dict[str, int] = field(default_factory=dict)
+    authoring_bots: frozenset[str] = frozenset({"copilot-swe-agent"})
+    policy_path: Path | None = None
+
+    def mode_for(self, repo: str) -> str:
+        return self.repo_overrides.get(repo.casefold(), self.mode)
+
+
+@dataclass
 class Config:
     """Top-level developer config.
 
@@ -99,6 +113,7 @@ class Config:
     bus: BusConfig
     researcher_mcp: ResearcherMCPConfig
     raw: dict[str, Any]  # original (resolved) dict — preserved for downstream consumers
+    review_gate: ReviewGateConfig = field(default_factory=ReviewGateConfig)
 
     @classmethod
     def load(cls, path: str | Path) -> "Config":
@@ -178,6 +193,7 @@ class Config:
         models = _parse_models(data.get("models"))
         bus = _parse_bus(data.get("bus"))
         researcher_mcp = _parse_researcher_mcp(data.get("researcher_mcp"))
+        review_gate = _parse_review_gate(data, config_dir)
 
         return cls(
             config_path=config_path,
@@ -190,12 +206,54 @@ class Config:
             bus=bus,
             researcher_mcp=researcher_mcp,
             raw=data,
+            review_gate=review_gate,
         )
 
 
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+
+def _parse_review_gate(data: dict[str, Any], config_dir: Path) -> ReviewGateConfig:
+    gate = data.get("review_gate", {})
+    integrity = data.get("review_integrity", {})
+    if not isinstance(gate, dict) or not isinstance(integrity, dict):
+        raise ConfigError("review_gate and review_integrity must be mappings")
+    mode = gate.get("mode", "advisory")
+    modes = ("advisory", "blocking")
+    if mode not in modes:
+        raise ConfigError("review_gate.mode must be advisory or blocking")
+    overrides = gate.get("repo_overrides", {})
+    if not isinstance(overrides, dict) or any(
+        not isinstance(repo, str) or repo.count("/") != 1 or not all(repo.split("/"))
+        or override not in modes for repo, override in overrides.items()
+    ):
+        raise ConfigError("review_gate.repo_overrides must map owner/repo to advisory or blocking")
+    issuers = gate.get("receipt_issuers", {})
+    if not isinstance(issuers, dict) or any(
+        not isinstance(login, str) or not login.casefold().endswith("[bot]")
+        or type(account_id) is not int or account_id <= 0
+        for login, account_id in issuers.items()
+    ):
+        raise ConfigError("review_gate.receipt_issuers must map App bot logins to positive account IDs")
+    bots = gate.get("authoring_bots", ["copilot-swe-agent"])
+    if not isinstance(bots, list) or any(not isinstance(bot, str) or not bot for bot in bots):
+        raise ConfigError("review_gate.authoring_bots must be a list of bot logins")
+    policy_path = None
+    if "policy_path" in integrity:
+        path = integrity["policy_path"]
+        if not isinstance(path, str) or not path.strip():
+            raise ConfigError("review_integrity.policy_path must be a nonempty path")
+        integrity["policy_path"] = str((config_dir / Path(path).expanduser()).resolve())
+        policy_path = Path(integrity["policy_path"])
+    return ReviewGateConfig(
+        mode=mode,
+        repo_overrides={repo.casefold(): override for repo, override in overrides.items()},
+        receipt_issuers={login.casefold(): account_id for login, account_id in issuers.items()},
+        authoring_bots=frozenset(bot.casefold().removesuffix("[bot]") for bot in bots),
+        policy_path=policy_path,
+    )
 
 
 def _resolve_path(

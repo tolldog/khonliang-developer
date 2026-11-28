@@ -20,6 +20,7 @@ import logging
 import re
 import sys
 import time
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Optional
 
@@ -188,13 +189,17 @@ class DeveloperAgent(BaseAgent):
         # both shadowed BaseAgent's fresher on-disk read AND drifted silently
         # when pyproject was bumped without touching this string.
 
+    @cached_property
+    def _developer_config(self):
+        from developer.config import Config
+
+        return Config.load(self.config_path)
+
     @property
     def pipeline(self):
         if self._pipeline is None:
-            from developer.config import Config
             from developer.pipeline import Pipeline
-            config = Config.load(self.config_path)
-            self._pipeline = Pipeline.from_config(config)
+            self._pipeline = Pipeline.from_config(self._developer_config)
         return self._pipeline
 
     @property
@@ -859,7 +864,7 @@ class DeveloperAgent(BaseAgent):
                    "detail": {"type": "string", "default": "brief"},
                    "timeout_s": {"type": "number", "default": 300}},
                   since="0.3.0"),
-            Skill("pr_ready", "Classify GitHub PR review and merge readiness",
+            Skill("pr_ready", "Report GitHub PR merge readiness and review gate admission",
                   {"repo": {"type": "string", "required": True,
                             "description": "GitHub repo in owner/name form"},
                    "pr_number": {"type": "integer", "required": True}},
@@ -1012,6 +1017,8 @@ class DeveloperAgent(BaseAgent):
                    "message": {"type": "string", "required": True},
                    "co_authors": {"type": "string", "default": "",
                                   "description": "comma-separated Name <email> list"},
+                   "authors": {"type": "array", "description": "Landed contributors: author "
+                               "trailer strings or {kind, model, client} objects; omitted means unknown"},
                    "branch_hint": {"type": "string", "default": "",
                                    "description": "if set, refuse the commit when the "
                                    "cwd's current branch doesn't match — catches "
@@ -1090,6 +1097,8 @@ class DeveloperAgent(BaseAgent):
                    "remote": {"type": "string", "default": "origin"},
                    "co_authors": {"type": "string", "default": "",
                                   "description": "comma-separated Name <email> list"},
+                   "authors": {"type": "array", "description": "Landed contributors: author "
+                               "trailer strings or {kind, model, client} objects; omitted means unknown"},
                    "set_upstream": {"type": "boolean", "default": False}},
                   since="0.16.0"),
             # PR-iteration composites (fr_developer_35fe69af): the three
@@ -1115,6 +1124,8 @@ class DeveloperAgent(BaseAgent):
                                        "message (if committing) and the PR "
                                        "title (if creating); a default is "
                                        "generated when omitted"},
+                   "authors": {"type": "array", "description": "Landed contributors for the "
+                               "commit: author trailer strings or {kind, model, client} objects"},
                    "auto_request_review": {"type": "boolean", "default": True},
                    "remote": {"type": "string", "default": "origin"},
                    "base": {"type": "string", "default": "main"},
@@ -1123,7 +1134,7 @@ class DeveloperAgent(BaseAgent):
             Skill("merge_pr",
                   "Squash-merge a PR, delete its branch, and record the "
                   "merge via the same FR auto-completion hook the PR "
-                  "watcher uses.",
+                  "watcher uses. Evaluates the review gate and binds merge to the assessed head.",
                   {"pr_url": {"type": "string", "required": True},
                    "delete_branch": {"type": "boolean", "default": True},
                    "merge_method": {"type": "string", "default": "squash"}},
@@ -4226,7 +4237,9 @@ class DeveloperAgent(BaseAgent):
             return {"error": "repo and pr_number are required"}
 
         try:
-            readiness = await GithubClient().pr_readiness(repo, pr_number)
+            readiness = await GithubClient().pr_readiness(
+                repo, pr_number, gate_config=self._developer_config.review_gate,
+            )
         except GithubClientError as e:
             await self._safe_report_gap("pr_ready", str(e))
             return {"error": str(e)}
@@ -4234,14 +4247,13 @@ class DeveloperAgent(BaseAgent):
         return {
             "state": readiness.state,
             "recommended_action": readiness.recommended_action,
-            "copilot_verdict": readiness.copilot_verdict,
             "latest_copilot_comment": readiness.latest_copilot_comment,
             "actionable_comments": readiness.actionable_comments,
-            "review_decision": readiness.review_decision,
             "merge_state": readiness.merge_state,
             "head_ref": readiness.head_ref,
             "head_sha": readiness.head_sha,
             "url": readiness.url,
+            "review_gate": readiness.review_gate,
         }
 
     # -- long-running PR fleet watcher --
@@ -4444,6 +4456,7 @@ class DeveloperAgent(BaseAgent):
             commit = GitClient(cwd).commit(
                 message=message,
                 co_authors=co_authors or None,
+                authors=args.get("authors"),
                 branch_hint=str(args.get("branch_hint", "") or ""),
             )
         except GitClientError as e:
@@ -4619,6 +4632,7 @@ class DeveloperAgent(BaseAgent):
                 paths=paths,
                 remote=args.get("remote") or "origin",
                 co_authors=co_authors or None,
+                authors=args.get("authors"),
                 set_upstream=_bool_arg(args, "set_upstream", default=False),
             )
         except GitClientError as e:
@@ -4659,6 +4673,7 @@ class DeveloperAgent(BaseAgent):
                 cwd,
                 branch,
                 commit_message=str(args.get("commit_message", "") or ""),
+                authors=args.get("authors"),
                 auto_request_review=_bool_arg(args, "auto_request_review", default=True),
                 remote=args.get("remote") or "origin",
                 base=args.get("base") or "main",
@@ -4683,6 +4698,7 @@ class DeveloperAgent(BaseAgent):
                 delete_branch=_bool_arg(args, "delete_branch", default=True),
                 merge_method=args.get("merge_method") or "squash",
                 on_merged=self._sync_fr_status_on_merge,
+                gate_config=self._developer_config.review_gate,
             )
         except (GithubClientError, PrReviewLoopError) as e:
             await self._safe_report_gap("merge_pr", str(e))
