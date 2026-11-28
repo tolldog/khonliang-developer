@@ -14,29 +14,54 @@ new model, prove the new path works, and remove old code last.
 | Split | Purpose | Owns | Does Not Own |
 | --- | --- | --- | --- |
 | Core Intelligence | Generic LLM and orchestration primitives. | model clients, roles, routing, consensus, knowledge stores, blackboards, generic compression, generic model-routing primitives | app workflows, repo-specific policy, bus runtime |
-| Communication Fabric | Runtime communication between agents, tools, and external sessions. | service registry, skill routing, request/reply, pub/sub, sessions, artifacts, MCP adapter | domain workflow logic, FR lifecycle, paper ingestion |
+| Communication Fabric | Runtime communication between agents, tools, and external sessions. | service registry, skill routing, request/reply, pub/sub, sessions, agent process lifecycle, MCP adapter | artifact or document storage, domain workflow logic, FR lifecycle, paper ingestion |
 | Agent Contract | Shared contract for things that run on the fabric. | `BaseAgent`, skill schemas, service metadata, response envelopes, registration protocol, test harnesses | bus server runtime, app-specific skills |
+| Artifact & Document Storage | Canonical storage for all artifacts and documents, transient or durable. | payloads and storage metadata, reads and writes, artifact viewer, retention and TTL sweeping, self-optimization based on usage and resource constraints | transport, source ingestion, library curation |
 | Developer Workflow | Turning ideas into implemented, reviewed code. | FR lifecycle, bundles, milestones, specs, git/GitHub workflow, repo hygiene orchestration, review workflow coordination | research ingestion, generic graph/vector algorithms |
 | Research & Evidence | Turning sources into structured evidence. | source ingestion, distillation queues, evidence briefs, concept graph population, researcher skills | active FR lifecycle, git/PR operations |
 | Research Primitives | Reusable research interfaces and algorithms. | vector indexes, graph/entity primitives, ranking/fusion, taxonomy structures, local document readers, base research contracts | app databases, live ingestion queues, app server startup |
-| Model Runtime & Scheduling | Choosing and running models efficiently. | model profiles, scheduling strategies, batching, runtime metrics, scheduler design references | developer/researcher workflows, bus service ownership |
+| Model Runtime & Scheduling | Choosing and running models efficiently. | inference execution, engine adapters, admission and scheduling, model residency, runtime metrics | developer/researcher workflows, bus service ownership |
 | Knowledge Library | Durable organization of the corpus. | paper taxonomy, neighborhoods, classification, librarian/reindex workflows, curated evidence organization | transient investigations, FR execution |
 | Investigation Workspace | Temporary exploratory research threads. | scoped investigations, one-way evidence links to corpus, hypotheses, comparison summaries | permanent corpus taxonomy unless promoted |
+| Review & Evaluation | Reviewing work and measuring inference quality and performance. | cross-vendor review and findings, provider implementations, benchmark harness and result contracts | developer workflow coordination, production inference scheduling |
+| Fleet Operations | Installing and updating the fleet. | operator-driven deployment and bootstrap tooling | agent workflow or bus runtime |
 | External Interface | How humans and external LLM sessions enter the ecosystem. | MCP exposure, CLI surfaces, compact tool responses, docs/guides | internal workflow ownership |
+
+**Artifact ownership (user decision, 2026-11-27; audit FAB-05).**
+Bus persisted artifacts before Store existed. Existing Bus artifact rows and
+the Store-to-Bus fallback are migration paths, not a second authority
+(`khonliang-bus/bus/db.py:199–223`,
+`khonliang-store/store/composite.py:132–166`). At cutover, Bus may forward
+payloads and references to Store but keeps no artifact rows. Store runs its
+own retention and cleanup and adapts its storage to usage and resource
+constraints without changing caller-facing IDs or retention guarantees.
 
 ## Repository Mapping
 
 | Repository | Primary Functional Split | Role |
 | --- | --- | --- |
 | `ollama-khonliang` | Core Intelligence | Importable core library for LLM clients, roles, routing, stores, consensus, and generic MCP/agent primitives. |
-| `khonliang-bus` | Communication Fabric | Running bus service, service registry, artifact store, lifecycle management, and MCP adapter. |
+| `khonliang-bus` | Communication Fabric | Bus runtime for registry, routing, pub/sub, sessions, agent process lifecycle, and the MCP adapter; forwards artifact operations without owning their storage. |
 | `khonliang-bus-lib` | Agent Contract | Shared importable bus interface: agent base, bus client, skill contracts, schemas, response envelopes, and test harnesses. |
+| `khonliang-store` | Artifact & Document Storage | Bus-native storage authority for artifacts and documents; owns their lifecycle, staging tools, and browser viewer. |
 | `khonliang-developer` | Developer Workflow | App/agent for FRs, bundles, milestones, specs, git/GitHub, repo hygiene, reviews, and implementation handoff. |
+| `khonliang-reviewer` | Review & Evaluation | Cross-vendor review agent; owns provider implementations, structured findings, and review usage telemetry. |
+| `khonliang-reviewer-lib` | Review & Evaluation | Shared review contracts, provider interface, artifact references, and token/cost accounting helpers. |
 | `khonliang-researcher` | Research & Evidence | App/agent for ingestion, distillation, evidence briefs, concept graph population, and researcher workflows. |
 | `khonliang-researcher-lib` | Research Primitives | Shared importable research interface and primitives used by researcher, developer, and clients. |
-| `khonliang-scheduler` | Model Runtime & Scheduling | Dormant scheduler service and design reference. Not active runtime today, but not abandoned. |
+| `khonliang-librarian` | Knowledge Library | Bus agent for federated discovery, classification, taxonomy and neighborhood rebuilds, gap detection, and investigation promotion. |
+| `khonliang-librarian-lib` | Knowledge Library | Transport-free knowledge-owner contracts and project-scoped `SelfCatalog` sidecars for index cards, not payloads or curation policy. |
+| `khonliang-dispatcher` | Model Runtime & Scheduling | Live inference execution service with engine adapters and an in-process scheduler. |
+| `khonliang-dispatcher-lib` | Model Runtime & Scheduling | Packaged inference client; owns the dispatcher wire interface and deadline-aware admission handling, not scheduling policy. |
+| `khonliang-scheduler` | Model Runtime & Scheduling (archival) | Historical Go scheduler and benchmarks; design reference, not an active service. |
+| `khonliang-benchmark` | Review & Evaluation | Bus-native inference evaluation agent and harness interface for cross-engine quality and speed measurements, with versioned result envelopes. |
+| `khonliang-deploy` | Fleet Operations | Standalone, manifest-driven deploy and bootstrap tools for operators; not a registered agent. |
 | `genealogy` | Client Application | Owned application client that must use packaged imports and bus skills. |
 | `autostock` | Client Application | Owned application client that must use packaged imports and bus skills. |
+
+Repository mapping provenance: user decision, 2026-11-27; audits XC-01 and RT-01.
+See the [True North charter](../proposals/true-north.md) for tiers and live
+skill inventory (XC-02).
 
 ## `X` And `X-lib` Rule
 
@@ -57,7 +82,9 @@ Examples:
 | Bus | `khonliang-bus` | `khonliang-bus-lib` |
 | Research | `khonliang-researcher` | `khonliang-researcher-lib` |
 | Developer | `khonliang-developer` | future `khonliang-developer-lib` only if shared developer primitives emerge |
-| Scheduler | dormant `khonliang-scheduler` | future `khonliang-scheduler-lib` only if reusable scheduler interfaces are split out |
+| Model runtime | `khonliang-dispatcher` | `khonliang-dispatcher-lib` |
+| Knowledge library | `khonliang-librarian` | `khonliang-librarian-lib` |
+| Review | `khonliang-reviewer` | `khonliang-reviewer-lib` |
 
 ## Import And Dependency Rules
 
@@ -215,7 +242,8 @@ Cross-ecosystem validation passes only when all of these checks are true:
 - `bus_skills` or equivalent registry inspection shows no stale duplicate skills.
 - A representative skill invocation succeeds for developer and researcher.
 - Large outputs return compact responses with artifact references where expected.
-- Artifact head, tail, excerpt, and distill operations work on produced artifacts.
+- Artifact refs for representative producers resolve through Store; head, tail, excerpt, and distill work on those refs.
+- Store applies retention and TTL cleanup; Bus retains no artifact rows after the cutover.
 - Agent stop/unload removes or disables its skills.
 - Agent restart refreshes changed skill definitions without duplicate registrations.
 - MCP adapter refresh exposes the current bus skill set.
@@ -230,16 +258,13 @@ Code is removed only when:
 - the boundary audit no longer reports unresolved high-priority violations, and
 - the deletion is reviewed as a scoped cleanup.
 
-## Scheduler Status
+## Model Runtime Status
 
-`khonliang-scheduler` is dormant, not abandoned. It is not part of the active
-runtime today, and new workflow integration should not target it directly.
-Keep its source, protocol experiments, and benchmarks as model-runtime design
-reference unless a later audit identifies generated artifacts or truly dead
-files.
-
-If scheduling is revived, expose it through a bus-native scheduler/model-router
-agent contract. Do not wire active clients directly to the old service shape.
+`khonliang-dispatcher` is the live owner of inference execution and scheduling
+(`khonliang-dispatcher/dispatcher/agent.py:925–936`; audit RT-01).
+`khonliang-scheduler` is archived Go prior art. Preserve its source, protocol
+experiments, and benchmarks as design references; do not target it with new
+workflow integrations.
 
 ## Boundary Matrix Shape
 
@@ -290,9 +315,5 @@ Import boundaries:
 
 - Whether `khonliang-developer-lib` is needed, or whether developer remains an
   app-only domain for now.
-- Whether the knowledge librarian is a separate agent in researcher or a
-  distinct application later.
-- Whether the scheduler is revived as a Python bus agent, a wrapped dormant Go
-  service, or remains only a design reference.
 - Which direct MCP servers survive as debug-only entrypoints after bus-native
   conversion.
