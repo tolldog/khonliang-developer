@@ -12,20 +12,29 @@ The khonliang ecosystem is a small, personally-maintained, local-first LLM engin
 
 ### Tier 1 — Core platform
 
-- **Services**: khonliang-bus (agent bus + service registry + MCP adapter + artifacts), khonliang-scheduler (LLM inference scheduling).
-- **Agents**: reviewer-primary, developer-primary, researcher-primary, librarian-primary.
-- **Libraries**: khonliang, khonliang-bus-lib, khonliang-reviewer-lib, khonliang-researcher-lib.
+- **Fabric — `khonliang-bus`**: service registry, routing, request/reply, pub/sub, sessions, agent process lifecycle, and MCP adapter. May forward artifact payloads and references; does not own or retain artifact rows.
+- **Storage — `khonliang-store`** (`store-primary`): sole authority for all artifacts and documents, including transient outputs. Owns their lifecycle (including retention, TTL sweeping, and cleanup), viewer, and storage self-optimization based on usage and resource constraints. Bus artifact storage predates Store and is a migration path, not a second backend.
+- **Inference runtime — `khonliang-dispatcher`** (`dispatcher-primary`): model execution and in-process scheduling. `khonliang-scheduler` is archived Go prior art, not part of the live runtime.
+- **Workflow agents**: `khonliang-reviewer` (cross-vendor review), `khonliang-developer` (development lifecycle), `khonliang-researcher` (source ingestion and distillation), `khonliang-librarian` (federated discovery, taxonomy, classification, and promotion of investigations into the library).
+- **Libraries**: `ollama-khonliang` (core `khonliang` package), `khonliang-bus-lib` (agent and fabric contracts), `khonliang-dispatcher-lib` (deadline-aware inference client), `khonliang-reviewer-lib` (shared review contracts and primitives), `khonliang-researcher-lib` (shared research primitives), and `khonliang-librarian-lib` (transport-free owner-side index-card contracts and catalogs).
 
 Platform code. Changes here ripple everywhere. Maximum-scrutiny review.
+
+Ownership provenance: user decision, 2026-11-27; audits XC-01, RT-01, and
+FAB-05. See [Functional Boundaries](../docs/ecosystem-functional-boundaries.md)
+for the repository map and migration boundary.
 
 ### Tier 2 — Extensions
 
 Same ecosystem, same contracts, new capability fitting an existing agent's charter or a clearly-scoped new agent. Must share platform contracts (Skill dataclass, bus transport, library types) — never fork them.
 
+- **`khonliang-benchmark`**: bus-native evaluation tooling for inference quality and speed across engines; owns the benchmark result envelope, not production inference routing.
+- **`khonliang-deploy`**: standalone, manifest-driven operator tooling for agent deployment and fleet bootstrap; not a bus agent.
+
 Example patterns:
 
 - New skills on existing agents (a topic-in-context brief generator, a severity-floor filter).
-- Future sibling agents sharing platform contracts (a calibration agent, a benchmark-runner agent).
+- A future sibling agent with a distinct role, such as calibration.
 
 ### Tier 3 — Reference consumers
 
@@ -33,77 +42,13 @@ Private sibling apps built **on** the platform. They depend on platform primitiv
 
 **Rule**: must not back-contaminate platform APIs with consumer-specific shapes. These are dogfooding targets — friction they surface is captured as *platform-generic* FRs, not consumer-specific ones. The tier boundary is the firewall.
 
-## Capability map (current state)
+## Capability map
 
-Four agents, 136 non-deprecated skills (139 total including the deprecated researcher `synergize` group), 1 collaborative flow. Counts are sourced from the live bus (`bus_services` + `bus_skills`) and verified against each agent's `register_skills()` at 2026-04-23.
-
-Skill counts reconcile against the per-agent tables below: reviewer 5 (1+3+1) + developer 69 (1+1+12+12+3+15+5+2+2+1+1+8+5+1) + researcher 57 (2+4+4+7+3+6+3+3+3+3+4+1+7+2+3+2, including the 3-skill deprecated `synergize` group) + librarian 8 = 139 total; excluding the deprecated group yields 136.
-
-### reviewer-primary — LLM-based review (narrow)
-
-Subtotal: 5.
-
-| Group | Skills |
-|---|---|
-| Agent-hygiene | `health_check` |
-| Review work | `review_text`, `review_diff`, `review_pr` |
-| Observability | `usage_summary` |
-
-### developer-primary — dev lifecycle + git/GitHub + bug/dogfood stores
-
-Subtotal: 69.
-
-| Group | Count |
-|---|---|
-| Agent-hygiene (`health_check`) | 1 |
-| Guides (`developer_guide`) | 1 |
-| FR lifecycle (promote/list/get/update/set_dependency/merge/next/migrate/candidates/local variants) | 12 |
-| Milestone + spec (get/list/propose/review/read/draft/traverse/update_status/supersede/update_frs/delete) | 12 |
-| Work units (next/list/handoff) | 3 |
-| Git local ops (status/log/diff/branches/commit/stage/unstage/checkout/create_branch/delete_branch/fetch/pull/push/show/rev_parse) | 15 |
-| GitHub + PR fleet (`pr_ready`, `watch_pr_fleet`, `list_pr_watchers`, `stop_pr_watcher`, `pr_fleet_status`) | 5 |
-| Session (checkpoint/resume) | 2 |
-| Repo hygiene (audit/apply) | 2 |
-| Cross-agent proxy (`get_paper_context`) | 1 |
-| Testing (`run_tests`) | 1 |
-| Bug store (file/list/get/update_status/link_pr/close/triage/link_fr) | 8 |
-| Dogfood store (log/list/get/triage/queue) | 5 |
-| Telemetry (`report_gap`) | 1 |
-
-### researcher-primary — corpus + distillation
-
-Subtotal: 57.
-
-| Group | Count |
-|---|---|
-| Agent-hygiene (`health_check`, `worker_status`) | 2 |
-| Guides (`catalog`, `coding_guide`, `research_guide`, `response_modes`) | 4 |
-| Knowledge store (ingest/search/context + file ingest) | 4 |
-| Papers (fetch variants, list, digest, context) | 7 |
-| Distillation (paper/pending/start) | 3 |
-| Concepts (freshness/matrix/path/taxonomy/tree/per-project) | 6 |
-| Triples (add/context/query) | 3 |
-| Relevance (find/score/evaluate) | 3 |
-| Synergize (deprecated shim + compare + concepts) | 3 |
-| Synthesize (landscape/project/topic) | 3 |
-| Idea workflow (brief/ingest/research/workspace) | 4 |
-| RSS (`browse_feeds`) | 1 |
-| Repo workflow (register/list/scan/ingest_github/research/project/landscape) | 7 |
-| Evidence-source aliases (`register_evidence_source`, `list_evidence_sources`) | 2 |
-| Ingest watchers (watch/list/stop) | 3 |
-| Research requests + briefs (`consume_research_request`, `brief_on`) | 2 |
-
-### librarian-primary — durable library taxonomy + classification
-
-Subtotal: 8. New agent added 2026-04-22 under `fr_researcher_9cbe1e54` to split long-lived library-graph ownership out of researcher. Researcher retains ingest + distill + investigation workspaces; librarian owns classification, taxonomy rebuilds, gap detection, and promotion of workspace artifacts into the durable library.
-
-| Group | Skills |
-|---|---|
-| Agent-hygiene | `health_check` |
-| Classification | `classify_paper` |
-| Taxonomy | `taxonomy_report`, `rebuild_neighborhoods` |
-| Coverage | `library_health`, `identify_gaps`, `suggest_missing_nodes` |
-| Promotion | `promote_investigation` |
+The live registry is the source of truth for agent and skill counts. On the
+target bus, use `bus_services` for registered agents and their status and
+`bus_skills` (optionally filtered by `agent_id`) for skill inventory. Counts
+describe that deployment, not the charter
+(`khonliang-bus/bus/mcp_adapter.py:292–304,812–827`; audit XC-02).
 
 ### Overlaps + gaps
 
@@ -127,9 +72,9 @@ Subtotal: 8. New agent added 2026-04-22 under `fr_researcher_9cbe1e54` to split 
 
 Distinct from the agent-role axis. Mechanisms in use:
 
-- **Multi-agent bus** — 4 agents concurrent today (reviewer, developer, researcher, librarian).
+- **Multi-agent bus** — registered agents run concurrently; use the live registry for the active set.
 - **Git worktrees** per branch — `git worktree add` for concurrent branches in one repo; not stash+switch.
-- **Multi-repo** — the 8 repos in the ecosystem are independent checkout surfaces.
+- **Multi-repo** — ecosystem repositories are independent checkout surfaces.
 - **Split-iTerm / parallel-Claude** — two Claude sessions, one per repo, sharing state only via memory + bus.
 - **Subagent dispatch** — the primary Claude session coordinates multiple parallel implementation agents.
 
