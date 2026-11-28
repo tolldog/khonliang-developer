@@ -1078,7 +1078,7 @@ class DeveloperAgent(BaseAgent):
             # mutation primitive that the PR-automation loop
             # (fr_developer_35fe69af) will consume.
             Skill("git_pr_commit_push",
-                  "Stage explicit paths, commit, push — gated on branch match",
+                  "Stage explicit paths, commit, push — refuses branch or staged-path mismatch",
                   {"cwd": {"type": "string", "required": True},
                    "branch": {"type": "string", "required": True,
                               "description": "the branch the caller expects to "
@@ -1240,7 +1240,7 @@ class DeveloperAgent(BaseAgent):
             # fr_developer_1324440c): triage loop. Phase 2B (GH issue
             # ingest, fr_developer_47271f34) is a separate follow-up PR.
             Skill("triage_bug", "Triage a bug: optionally update severity/status "
-                  "and optionally escalate to a new FR (idempotent).",
+                  "and optionally escalate to a new FR in the bug's project (idempotent).",
                   {"bug_id": {"type": "string", "required": True},
                    "severity": {"type": "string", "default": "",
                                 "description": "optional new severity"},
@@ -1257,7 +1257,7 @@ class DeveloperAgent(BaseAgent):
                    "fr_id": {"type": "string", "required": True}},
                   since="0.16.0"),
             Skill("triage_dogfood", "Triage a dogfood observation. Promotion "
-                  "preserves the original observation verbatim.",
+                  "preserves the observation verbatim and creates records in its project.",
                   {"dog_id": {"type": "string", "required": True},
                    "action": {"type": "string", "required": True,
                               "description": "'promote_to_bug' / 'promote_to_fr' / "
@@ -5084,6 +5084,8 @@ class DeveloperAgent(BaseAgent):
     async def handle_triage_bug(self, args):
         """Triage a bug: optional severity/status update + optional FR escalation.
 
+        New companion FRs are created in the bug's project.
+
         Idempotent re-escalation: if the bug already has ``linked_frs``
         and ``escalate_to_fr`` is true, return the existing linkage
         rather than creating another FR.
@@ -5161,6 +5163,7 @@ class DeveloperAgent(BaseAgent):
                         concept="triage",
                         classification="app",
                         backing_papers=[bug.id],
+                        project=bug.project,
                     )
                     created_fr_id = fr.id
                 except FRError as e:
@@ -5233,9 +5236,9 @@ class DeveloperAgent(BaseAgent):
     async def handle_triage_dogfood(self, args):
         """Triage a dogfood observation.
 
-        Promote paths preserve the observation row verbatim — only
-        status and promoted_to change. Dismiss / mark_duplicate route
-        straight through to the Phase-1 terminal methods.
+        Promote paths create records in the observation's project and preserve
+        the observation row verbatim — only status and promoted_to change.
+        Dismiss / mark_duplicate route straight through to the Phase-1 terminal methods.
         """
         from developer.bug_store import BugError
         from developer.dogfood_store import (
@@ -5337,9 +5340,8 @@ class DeveloperAgent(BaseAgent):
         if action == "promote_to_bug":
             # Idempotent re-promotion: if this dog has already been
             # promoted to a bug, return that existing bug_id instead of
-            # calling file_bug again. The downstream id is deterministic
-            # in (target, title, description, observed_entity), so a retry
-            # of the full path would raise a collision on file_bug BEFORE
+            # calling file_bug again. A retry using the same project and
+            # content would raise a collision on file_bug BEFORE
             # record_promotion could no-op — leaving the handler stuck.
             # Mirror triage_bug's escalation_reused flag so callers can
             # tell it was a replay.
@@ -5364,6 +5366,7 @@ class DeveloperAgent(BaseAgent):
                     observed_entity=dog.context,
                     severity=_kind_to_severity(dog.kind),
                     reporter=dog.reporter,
+                    project=dog.project,
                 )
             except BugError as e:
                 await self._safe_report_gap("triage_dogfood", str(e))
@@ -5408,6 +5411,7 @@ class DeveloperAgent(BaseAgent):
                     concept="dogfood",
                     classification="app",
                     backing_papers=[dog.id],
+                    project=dog.project,
                 )
             except FRError as e:
                 await self._safe_report_gap("triage_dogfood", str(e))

@@ -546,6 +546,28 @@ async def test_git_pr_commit_push_handler_refuses_main(harness, git_repo):
     assert "protected" in result["error"]
 
 
+@pytest.mark.asyncio
+async def test_git_pr_commit_push_handler_refuses_unrelated_staged_path(harness, git_repo):
+    import subprocess
+
+    subprocess.run(["git", "checkout", "-b", "feat/x"], cwd=git_repo, check=True,
+                   capture_output=True)
+    (git_repo / "unrelated.txt").write_text("leave staged\n")
+    subprocess.run(["git", "add", "unrelated.txt"], cwd=git_repo, check=True)
+    (git_repo / "requested.txt").write_text("leave unstaged\n")
+
+    result = await harness.call("git_pr_commit_push", {
+        "cwd": str(git_repo),
+        "branch": "feat/x",
+        "message": "only requested.txt",
+        "paths": "requested.txt",
+    })
+    assert result["error"] == (
+        "pr_commit_push refused: staged paths outside requested paths: "
+        "['unrelated.txt']. Include them explicitly or unstage them first."
+    )
+
+
 # -- PR-iteration composites (fr_developer_35fe69af) --
 
 

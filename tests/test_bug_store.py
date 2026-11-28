@@ -686,7 +686,8 @@ def test_update_severity_refuses_terminal(store):
 # -- triage_bug handler --
 
 
-def test_triage_bug_escalate_round_trip(pipeline):
+@pytest.mark.parametrize("project", ["alpha", "beta"])
+def test_triage_bug_escalate_round_trip(pipeline, project):
     """Bug filed → triaged → FR created → bug.linked_frs populated → FR description references bug."""
     agent = _make_agent(pipeline)
     filed = _run(agent.handle_file_bug({
@@ -695,6 +696,7 @@ def test_triage_bug_escalate_round_trip(pipeline):
         "description": "body of the bug",
         "reproduction": "steps A then B",
         "severity": "high",
+        "project": project,
     }))
     result = _run(agent.handle_triage_bug({
         "bug_id": filed["bug_id"],
@@ -708,6 +710,7 @@ def test_triage_bug_escalate_round_trip(pipeline):
 
     fr = pipeline.frs.get(result["escalated_fr_id"])
     assert fr is not None
+    assert fr.project == project
     # FR description seeded from the bug — must reference the bug id
     # so provenance survives a reader of the FR alone.
     assert filed["bug_id"] in fr.description

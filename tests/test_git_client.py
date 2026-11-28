@@ -806,6 +806,84 @@ def test_pr_commit_push_happy_path(client, repo_path):
     assert client.current_branch() == "feat/x"
 
 
+@pytest.mark.parametrize("change", ["modify", "delete", "rename"])
+def test_pr_commit_push_refuses_unrelated_staged_paths(client, repo_path, change):
+    _run("checkout", "-b", "feat/x", cwd=repo_path)
+    if change == "modify":
+        (repo_path / "a.txt").write_text("unrelated modification\n")
+        _run("add", "a.txt", cwd=repo_path)
+    elif change == "delete":
+        _run("rm", "a.txt", cwd=repo_path)
+    else:
+        # Both sides count, even when the rename destination is requested.
+        _run("mv", "a.txt", "b.txt", cwd=repo_path)
+    (repo_path / "b.txt").write_text("requested change\n")
+    index = repo_path / ".git" / "index"
+    before = index.read_bytes()
+    head_before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_path)
+
+    with pytest.raises(GitGuardError, match=r"staged paths outside requested paths: \['a\.txt'\]"):
+        client.pr_commit_push("feat/x", "only b.txt", ["b.txt"])
+
+    assert index.read_bytes() == before
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_path) == head_before
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_pr_commit_push_allows_requested_staged_path(client, repo_path, absolute):
+    _run("checkout", "-b", "feat/x", cwd=repo_path)
+    (repo_path / "a.txt").write_text("requested change\n")
+    _run("add", "a.txt", cwd=repo_path)
+    path = str(repo_path.resolve() / "a.txt") if absolute else "./a.txt"
+    with patch.object(_GitCmd, "push", lambda *_a, **_kw: "", create=True):
+        result = client.pr_commit_push("feat/x", "only a.txt", [path])
+    assert result["commit"]["message"] == "only a.txt"
+
+
+@pytest.mark.parametrize("stage_outside", [False, True])
+def test_pr_commit_push_checks_staged_paths_against_directory(client, repo_path, stage_outside):
+    _run("checkout", "-b", "feat/x", cwd=repo_path)
+    (repo_path / "src").mkdir()
+    (repo_path / "src" / "a.py").write_text("requested change\n")
+    _run("add", "src/a.py", cwd=repo_path)
+
+    if stage_outside:
+        (repo_path / "src-other").mkdir()
+        (repo_path / "src-other" / "a.py").write_text("unrelated change\n")
+        _run("add", "src-other/a.py", cwd=repo_path)
+        index = repo_path / ".git" / "index"
+        before = index.read_bytes()
+        head_before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_path)
+        with pytest.raises(GitGuardError, match="src-other/a.py"):
+            client.pr_commit_push("feat/x", "only src", ["src/"])
+        assert index.read_bytes() == before
+        assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_path) == head_before
+    else:
+        with patch.object(_GitCmd, "push", lambda *_a, **_kw: "", create=True):
+            client.pr_commit_push("feat/x", "only src", ["src/"])
+        changed = subprocess.check_output(
+            ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"], cwd=repo_path,
+        )
+        assert changed == b"src/a.py\n"
+
+
+def test_pr_commit_push_relative_path_from_nested_cwd(repo_path):
+    _run("checkout", "-b", "feat/x", cwd=repo_path)
+    nested = repo_path / "src"
+    nested.mkdir()
+    (nested / "a.txt").write_text("requested change\n")
+    (repo_path / "a.txt").write_text("unrelated change\n")
+    _run("add", "src/a.txt", cwd=repo_path)
+
+    with patch.object(_GitCmd, "push", lambda *_a, **_kw: "", create=True):
+        GitClient(nested).pr_commit_push("feat/x", "only src/a.txt", ["src/a.txt"])
+
+    changed = subprocess.check_output(
+        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"], cwd=repo_path,
+    )
+    assert changed == b"src/a.txt\n"
+
+
 def test_pr_commit_push_refuses_wildcard_paths(client, repo_path):
     _run("checkout", "-b", "feat/x", cwd=repo_path)
     with pytest.raises(GitGuardError, match="wildcard"):
