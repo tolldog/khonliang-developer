@@ -5501,7 +5501,7 @@ async def test_run_tests_store_error_envelope_yields_none_artifact_id(harness, m
 
 @pytest.fixture
 def run_tests_store_harness(temp_config_file, monkeypatch):
-    from khonliang_bus import store_client
+    store_client = pytest.importorskip("khonliang_bus.store_client")
 
     cfg = temp_config_file({"artifacts": {"backend": "store"}})
     harness = AgentTestHarness(DeveloperAgent, config_path=str(cfg))
