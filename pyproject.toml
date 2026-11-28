@@ -31,6 +31,9 @@ dependencies = [
     # /mnt/dev/ttoll/dev/khonliang-librarian-lib for this co-developed
     # workspace. Bootstrap: pip install -e /mnt/dev/ttoll/dev/khonliang-librarian-lib -e .
     "khonliang-librarian-lib",
+    # Re-pin to the merge commit when khonliang-reviewer-lib PR #8 lands;
+    # a squash merge would orphan this receipt-bearing revision.
+    "khonliang-reviewer-lib @ git+https://github.com/tolldog/khonliang-reviewer-lib.git@1c27b26642971263eedd2f81ee2ade86d076f77e",
     "pyyaml>=6.0",
     "mcp>=1.0.0",
     "khonliang-bus-lib>=0.5.0",  # >=0.5.0 for Welcome / WelcomeEntryPoint exports

@@ -59,7 +59,11 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Awaitable, Callable, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
+
+if TYPE_CHECKING:
+    from developer.config import ReviewGateConfig
+    from developer.git_client import AuthorInputs
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +134,7 @@ async def maybe_update_pr(
     branch: str,
     *,
     commit_message: str = "",
+    authors: AuthorInputs | None = None,
     auto_request_review: bool = True,
     remote: str = "origin",
     base: str = "main",
@@ -205,7 +210,7 @@ async def maybe_update_pr(
         message = commit_message.strip() or f"chore: sync {branch}"
         if unstaged_paths:
             git.stage(unstaged_paths)
-        git.commit(message, branch_hint=branch)
+        git.commit(message, branch_hint=branch, authors=authors)
         committed = True
     # Commits made locally before this call (e.g. via a prior
     # ``git_pr_commit_push``) but never pushed also count as "local work
@@ -245,7 +250,7 @@ async def maybe_update_pr(
         pr_number = existing["number"]
         pr_url = existing["html_url"]
     else:
-        title = commit_message.strip() or branch
+        title = commit_message.strip().split("\n", 1)[0] or branch
         body = pr_body or f"Automated PR for `{branch}` via maybe_update_pr."
         opened = await gh.create_pr(repo, title=title, body=body, head=branch, base=base)
         pr_number = opened["number"]
@@ -281,9 +286,11 @@ async def merge_pr_and_sync(
     merge_method: str = "squash",
     github_client: Optional[Any] = None,
     on_merged: Optional[OnMergedFn] = None,
+    gate_config: ReviewGateConfig | None = None,
 ) -> dict:
     """Squash-merge a PR, optionally delete its branch, then "record in
     store" via ``on_merged``.
+    Squash merges preserve the assessed commits' combined author trailers.
 
     ``on_merged`` is the same ``(repo, pr_number, title) -> None`` shape
     the PR watcher already uses for FR auto-completion
@@ -323,12 +330,30 @@ async def merge_pr_and_sync(
 
     Either way: fail loud/safe, not silent/wrong.
     """
-    from developer.github_client import GithubClient, GithubClientError
+    from developer.github_client import GithubClient, GithubClientError, GithubMergeConflictError
+    from developer.review_gate import evaluate_pr_admission
 
     gh = github_client if github_client is not None else GithubClient()
     repo, pr_number = parse_pr_url(pr_url)
 
     pr = await gh.get_pr(repo, pr_number)
+    gate = await evaluate_pr_admission(gh, repo, pr_number, pr, gate_config)
+
+    def refused(note: str, error: str) -> dict:
+        snapshot = gate.to_dict()
+        if note == "stale_head":
+            snapshot["admitted"] = False
+            snapshot["reasons"].append("stale_head")
+        return {
+            "repo": repo, "pr_number": pr_number, "merged": False, "sha": "",
+            "branch": pr.get("head", ""), "branch_deleted": False, "note": note,
+            "error": error, "review_gate": snapshot,
+        }
+
+    if pr.get("merged") or pr.get("state") == "closed":
+        return refused("not_open", "PR is not open")
+    if gate.mode == "blocking" and not gate.admitted:
+        return refused("review_gate_rejected", "PR did not pass the review gate")
     title = str(pr.get("title") or "")
     body = str(pr.get("body") or "")
     head_ref = str(pr.get("head") or "")
@@ -338,7 +363,33 @@ async def merge_pr_and_sync(
     # against. An empty head_repo is "unknown", not "same repo".
     same_repo_confirmed = bool(head_repo) and head_repo.lower() == base_repo.lower()
 
-    merge_result = await gh.merge_pr(repo, pr_number, method=merge_method)
+    squash_commit = {}
+    if merge_method == "squash":
+        trailers = "\n".join(sorted(author.format() for author in gate.author_trailers))
+        description = body.rstrip()
+        # Only the final trailer paragraph represents provenance. Keep PR
+        # text separate so it cannot contribute authors to the squash.
+        squash_commit = {
+            "commit_title": f"{title} (#{pr_number})",
+            "commit_message": f"{description}\n\n{trailers}" if description else trailers,
+        }
+
+    try:
+        current = await gh.get_pr(repo, pr_number)
+        if not gate.head_sha or not gate.base_sha or (
+            current.get("head_sha"), current.get("base_sha")
+        ) != (gate.head_sha, gate.base_sha):
+            return refused("stale_head", "PR head or base changed; refresh and review the new revision")
+        if current.get("merged") or current.get("state") != "open":
+            return refused("not_open", "PR is not open")
+        merge_result = await gh.merge_pr(
+            repo, pr_number, method=merge_method, expected_head_sha=gate.head_sha,
+            **squash_commit,
+        )
+    except GithubMergeConflictError as exc:
+        return refused("stale_head", str(exc))
+    except GithubClientError as exc:
+        return refused("merge_failed", str(exc))
     merged = bool(merge_result.get("merged", False))
 
     branch_deleted = False
@@ -415,4 +466,5 @@ async def merge_pr_and_sync(
         "branch": head_ref,
         "branch_deleted": branch_deleted,
         "note": note,
+        "review_gate": gate.to_dict(),
     }

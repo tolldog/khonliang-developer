@@ -140,11 +140,9 @@ must be true or each pass wastes round-trips.
    `--paginate`. The default is the GitHub API's per-page limit
    (30 items); a deep PR with 30+ comments silently returns only
    the first page otherwise.
-4. **Saturation has two shapes.** (a) The literal "nothing more to
-   say" issue-thread comment; (b) the same findings restated across
-   passes with no genuinely new ones (post-defer-receipt
-   restatements). Both signal admin-merge — but (b) requires that
-   you've actually filed the deferral receipts, not just promised to.
+4. **Saturation is not clearance.** Repeated findings or a "nothing more
+   to say" issue comment can help prioritize follow-up, but neither clears
+   a formal change request nor supplies a review receipt.
 5. **Verify deferral claims with file-evidence before merge.** If
    you write "FR for X is already filed" in a PR comment, check
    first. Use `file_bug` (NOT `draft_fr_from_request` — that
@@ -152,8 +150,7 @@ must be true or each pass wastes round-trips.
    verifiable `bug_id` at deferral time, then paste the id in the
    PR thread response. Real-world failure: a pass-9 PR comment
    claimed "FRs already filed" — none existed; cross-check at
-   pass-10 caught it; four `bug_*` ids filed retroactively before
-   admin-merge.
+   pass-10 caught it; four `bug_*` IDs were filed before the merge.
 6. **Bus-event filter axis** for `bus_wait_for_event`:
    `response.event.payload.summary.{repo, pr_number, review_state,
    review_author, delivery_id}`. Three topics needed:
@@ -208,11 +205,25 @@ README edits, or config changes in focused commits with tests and review.
 
 PR review policy for this workspace:
 
-- Always tag `@copilot` in a PR comment when requesting review.
-- Read Copilot review/comments before merging.
-- Address review findings before merge.
-- If branch policy blocks despite a clear Copilot pass, use the repository's
-  normal admin path only after confirming the review text is clear.
+- Pass `authors` to `git_commit`, `git_pr_commit_push`, or `maybe_update_pr`
+  with every material contributor to the landed changes. Use a full
+  `Khonliang-Author-v1` trailer or a `{kind, model, client}` object per
+  contributor (omit `model` unless `kind` is `model`). Use the actual
+  `provider/model-id` and `client/version`; omission records unknown.
+- Request `reviewer.review_pr` for the current revision. Its dedicated
+  GitHub App posts a receipt in a formal `COMMENTED` review, not a native
+  approval. Copilot comments and inline findings are advisory.
+- Read `pr_ready.review_gate` for admission, reason codes, revision and
+  receipt ID. A missing, stale or non-independent receipt is not clearance.
+  Fix provenance or request a fresh independent review; address formal
+  change requests separately. Do not use admin merge to bypass missing
+  evidence or branch policy.
+- Use `merge_pr` rather than a separate unchecked merge. It checks the
+  gate again and refuses when head or base changed. In advisory mode
+  gate findings are reported without enforcement; blocking mode enforces
+  admission. GitHub's branch rules apply separately in both modes.
+  Squash merges preserve the assessed commits' author trailers, including
+  explicit unknown lineage where commits lack verifiable trailers.
 
 ## Configuration
 

@@ -18,6 +18,17 @@ catalog_db_path: data/developer_catalog.db
 workspace_root: /path/to/dev
 prompts_dir: prompts
 
+# Developer and Reviewer must reference the same operator-managed policy file.
+review_integrity:
+  policy_path: independence-policy.example.yaml
+
+review_gate:
+  mode: advisory                       # advisory (default) or blocking
+  repo_overrides: {}                    # e.g. {your-org/pilot-repo: blocking}
+  receipt_issuers: {}                   # e.g. {"your-reviewer-app[bot]": 12345678}
+  # IDs above are GitHub bot account IDs, not App or installation IDs.
+  authoring_bots: [copilot-swe-agent]   # these accounts never vote
+
 # Projects developer manages. Each entry needs an absolute `repo` path
 # and an optional `specs_dir` (relative to the repo, defaults to "specs").
 # Edit these to match your local checkout layout.

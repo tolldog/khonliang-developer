@@ -26,7 +26,12 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from developer.config import ReviewGateConfig
+
+_GIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 logger = logging.getLogger(__name__)
 
@@ -71,18 +76,20 @@ def _pr_side_repo_full_name(side: Any) -> str:
 class GithubReview:
     """Normalized shape of a PR review for downstream consumers.
 
-    Keeps the schema simple (id, reviewer, state, body, submitted_at) so
-    the FR for PR review ingest doesn't have to deal with githubkit's
-    response models directly.
+    Keeps GitHub's account and revision identifiers for review admission.
     """
 
     id: int
     pr_number: int
     repo: str                       # "owner/name"
     reviewer: str                   # login, e.g. "copilot-pull-request-reviewer[bot]"
-    state: str                      # APPROVED | CHANGES_REQUESTED | COMMENTED | PENDING
+    state: str                      # APPROVED | CHANGES_REQUESTED | COMMENTED | DISMISSED
     body: str
     submitted_at: str | None        # ISO8601 string; None if still draft
+    commit_id: str | None = None
+    reviewer_id: int | None = None
+    reviewer_type: str = ""
+    author_association: str = ""
 
 
 @dataclass
@@ -112,14 +119,13 @@ class GithubPRReadiness:
 
     state: str
     recommended_action: str
-    copilot_verdict: str
     latest_copilot_comment: str
     actionable_comments: int
-    review_decision: str
     merge_state: str
     head_ref: str
     head_sha: str
     url: str
+    review_gate: dict[str, Any]
 
 
 # Lifecycle-terminal ``GithubPRReadiness.state`` values. Their
@@ -140,19 +146,14 @@ class GithubMergeBlockedError(GithubClientError):
 
     Raised when GitHub's merge endpoint returns 405 Method Not Allowed —
     typically because branch protection requires reviews, required checks,
-    or similar gates that haven't been satisfied. Callers with bypass
-    permission (the solo-maintainer case this project runs as) should
-    pass ``admin_bypass=True`` to :meth:`GithubClient.merge_pr` so the
-    bypass is explicit in logs and audit trails, instead of a silently
-    successful REST call.
+    or similar rules that haven't been satisfied.
     """
 
 
 class GithubMergeConflictError(GithubClientError):
-    """Merge rejected because the PR has conflicts or the base has moved.
+    """Merge rejected with HTTP 409: conflicts or a changed revision.
 
-    Raised when GitHub's merge endpoint returns 409 Conflict. Callers
-    typically need to rebase / update the branch before retrying.
+    Refresh the PR and re-evaluate the new revision before retrying.
     """
 
 
@@ -269,15 +270,36 @@ class GithubClient:
 
     async def list_pr_reviews(self, repo: str, pr_number: int) -> list[GithubReview]:
         """Return all submitted reviews on a PR as normalized records.
-
-        ``repo`` is ``"owner/name"``. Excludes pending (draft) reviews by
-        default — those have no ``submitted_at``.
+        Excludes pending drafts but retains dismissed reviews as tombstones.
         """
         owner, name = self._split_repo(repo)
+        result: list[GithubReview] = []
+        page = 1
         try:
-            resp = await self._client().rest.pulls.async_list_reviews(
-                owner=owner, repo=name, pull_number=pr_number,
-            )
+            while True:
+                resp = await self._client().rest.pulls.async_list_reviews(
+                    owner=owner, repo=name, pull_number=pr_number, per_page=100, page=page,
+                )
+                batch = resp.parsed_data
+                result.extend(
+                    GithubReview(
+                        id=r.id,
+                        pr_number=pr_number,
+                        repo=repo,
+                        reviewer=r.user.login if r.user else "unknown",
+                        state=r.state,
+                        body=r.body or "",
+                        submitted_at=_as_iso(r.submitted_at) or None,
+                        commit_id=getattr(r, "commit_id", None),
+                        reviewer_id=getattr(r.user, "id", None),
+                        reviewer_type=getattr(r.user, "type", ""),
+                        author_association=getattr(r, "author_association", ""),
+                    )
+                    for r in batch if r.state.upper() != "PENDING"
+                )
+                if len(batch) < 100:
+                    break
+                page += 1
         except asyncio.CancelledError:
             # CancelledError subclasses Exception (since 3.8); never
             # convert cooperative cancellation into GithubClientError.
@@ -285,22 +307,51 @@ class GithubClient:
         except Exception as e:
             raise classify_github_error(e, f"list_pr_reviews({repo}#{pr_number})") from e
 
-        result: list[GithubReview] = []
-        for r in resp.parsed_data:
-            if r.submitted_at is None:
-                continue  # still drafting, skip
-            result.append(
-                GithubReview(
-                    id=r.id,
-                    pr_number=pr_number,
-                    repo=repo,
-                    reviewer=r.user.login if r.user else "unknown",
-                    state=r.state,
-                    body=r.body or "",
-                    submitted_at=_as_iso(r.submitted_at),
-                )
-            )
         return result
+
+    async def compare_commit_messages(
+        self, repo: str, base_sha: str, head_sha: str,
+    ) -> tuple[str, dict[str, str]]:
+        """Return merge base and every commit message in the pinned base...head comparison."""
+        if not _GIT_SHA.fullmatch(base_sha) or not _GIT_SHA.fullmatch(head_sha):
+            raise GithubClientError("compare_commit_messages requires full base and head SHAs")
+        owner, name = self._split_repo(repo)
+        commits = {}
+        merge_base, total = "", None
+        try:
+            page = 1
+            while True:
+                response = await self._client().rest.repos.async_compare_commits(
+                    owner=owner, repo=name, basehead=f"{base_sha}...{head_sha}",
+                    page=page, per_page=100,
+                )
+                data = response.parsed_data
+                if page == 1:
+                    merge_base, total = data.merge_base_commit.sha, data.total_commits
+                batch = data.commits
+                if (
+                    data.base_commit.sha != base_sha or data.merge_base_commit.sha != merge_base
+                    or data.total_commits != total or not _GIT_SHA.fullmatch(merge_base)
+                    or type(total) is not int or total < 0
+                ):
+                    raise GithubClientError("inconsistent pinned commit comparison")
+                for commit in batch:
+                    if (
+                        not _GIT_SHA.fullmatch(commit.sha) or commit.sha in commits
+                        or not isinstance(commit.commit.message, str)
+                    ):
+                        raise GithubClientError("invalid or duplicate commit in pinned comparison")
+                    commits[commit.sha] = commit.commit.message
+                if len(batch) < 100 or len(commits) >= total:
+                    break
+                page += 1
+            if len(commits) != total or (total and head_sha not in commits):
+                raise GithubClientError("incomplete pinned commit comparison")
+        except (asyncio.CancelledError, GithubClientError):
+            raise
+        except Exception as exc:
+            raise classify_github_error(exc, f"compare_commit_messages({repo})") from exc
+        return merge_base, commits
 
     async def list_pr_review_comments(
         self, repo: str, pr_number: int,
@@ -417,8 +468,8 @@ class GithubClient:
 
         Surfaced fields: ``number``, ``title``, ``body``, ``state``,
         ``draft``, ``mergeable``, ``mergeable_state``, ``author``,
-        ``head``, ``head_sha``, ``head_repo``, ``base``, ``base_repo``,
-        ``html_url``, ``merged``, ``merged_at``.
+        ``author_id``, ``head``, ``head_sha``, ``head_repo``, ``base``, ``base_sha``,
+        ``base_repo``, ``repo_id``, ``html_url``, ``merged``, ``merged_at``.
 
         ``head_repo`` / ``base_repo`` are ``"owner/name"`` strings for
         the repo each side lives in (fr_developer_35fe69af Codex R1
@@ -469,129 +520,73 @@ class GithubClient:
             "mergeable": pr.mergeable,
             "mergeable_state": getattr(pr, "mergeable_state", None),
             "author": pr.user.login if pr.user else "unknown",
+            "author_id": getattr(pr.user, "id", None),
             "head": pr.head.ref,
             "head_sha": getattr(pr.head, "sha", ""),
             "head_repo": _pr_side_repo_full_name(pr.head),
             "base": pr.base.ref,
+            "base_sha": getattr(pr.base, "sha", ""),
+            "repo_id": getattr(getattr(pr.base, "repo", None), "id", None),
             "base_repo": _pr_side_repo_full_name(pr.base),
             "html_url": pr.html_url,
             "merged": bool(getattr(pr, "merged", False)),
             "merged_at": merged_at,
         }
 
-    async def pr_readiness(self, repo: str, pr_number: int) -> GithubPRReadiness:
-        """Classify whether a PR is ready for normal merge, admin merge, or fixes.
+    async def pr_readiness(
+        self, repo: str, pr_number: int, *, gate_config: ReviewGateConfig | None = None,
+    ) -> GithubPRReadiness:
+        """Summarize branch status and report the same admission decision used by merge."""
+        from developer.review_gate import evaluate_pr_admission
 
-        This intentionally uses the REST surface already present in this
-        client. It cannot see GraphQL review-thread resolution state, but it
-        does capture the failure mode we hit repeatedly: Copilot clears the
-        latest commit in conversation comments while branch policy still
-        reports a review block.
-
-        Terminal states (merged, closed-unmerged) short-circuit before
-        the review/comment fetches so polling workflows don't spend
-        three extra REST calls per loop on PRs that are already done.
-        """
         pr = await self.get_pr(repo, pr_number)
         merge_state = str(pr.get("mergeable_state") or "unknown").lower()
-
-        # Terminal states are answered from `pr` alone — a merged or
-        # closed-unmerged PR has no actionable readiness ladder.
-        # `recommended_action` stays meaningful so summary displays
-        # like ``session_checkpoint`` don't render it as ``?``;
-        # downstream filtering uses the ``state`` field (in
-        # TERMINAL_PR_STATES) rather than the action string.
-        # GitHub's ``state`` is ``closed`` for both merged and
-        # closed-unmerged; the ``merged`` boolean disambiguates.
-        # Falling through to the review ladder used to misclassify
-        # merged PRs as ``needs_fixes`` whenever a CHANGES_REQUESTED
-        # review predated the merge (bug_developer_b317e4ea).
+        gate = await evaluate_pr_admission(self, repo, pr_number, pr, gate_config)
+        copilot_note, actionable_comments = "", 0
         if pr.get("merged"):
-            return GithubPRReadiness(
-                state="merged",
-                recommended_action="no_action",
-                copilot_verdict="",
-                latest_copilot_comment="",
-                actionable_comments=0,
-                review_decision="unknown",
-                merge_state=merge_state,
-                head_ref=pr.get("head", ""),
-                head_sha=pr.get("head_sha", ""),
-                url=pr.get("html_url", ""),
-            )
-        if str(pr.get("state") or "").lower() == "closed":
-            return GithubPRReadiness(
-                state="closed_unmerged",
-                recommended_action="reopen_or_drop",
-                copilot_verdict="",
-                latest_copilot_comment="",
-                actionable_comments=0,
-                review_decision="unknown",
-                merge_state=merge_state,
-                head_ref=pr.get("head", ""),
-                head_sha=pr.get("head_sha", ""),
-                url=pr.get("html_url", ""),
-            )
-
-        # Active PR — fetch review state concurrently and run the ladder.
-        reviews, review_comments, issue_comments = await asyncio.gather(
-            self.list_pr_reviews(repo, pr_number),
-            self.list_pr_review_comments(repo, pr_number),
-            self.list_pr_issue_comments(repo, pr_number),
-        )
-        copilot_comment = _latest_copilot_clear_comment(
-            issue_comments, head_sha=pr.get("head_sha", ""),
-        )
-        copilot_verdict = "clear" if copilot_comment else "pending"
-        blocking_reviews = [
-            r for r in reviews
-            if r.state.upper() == "CHANGES_REQUESTED"
-        ]
-        effective_blocking_reviews = [
-            r for r in blocking_reviews
-            if not (copilot_comment and is_copilot_login(r.reviewer))
-        ]
-        actionable_comments = len(review_comments)
-
-        if pr.get("draft"):
-            state = "blocked_draft"
-            action = "mark_ready_for_review"
-        elif effective_blocking_reviews:
-            state = "needs_fixes"
-            action = "address_changes_requested"
-        elif actionable_comments and copilot_verdict != "clear":
-            state = "needs_fixes"
-            action = "address_review_comments"
-        elif copilot_verdict != "clear":
-            state = "needs_copilot_rereview"
-            action = "comment_@copilot_for_review"
-        elif merge_state in {"clean", "unstable", "has_hooks"}:
-            state = "ready_normal_merge"
-            action = "merge"
-        elif merge_state == "blocked":
-            state = "ready_admin_merge_policy_blocked"
-            action = "admin_merge_if_operator_approves"
-        elif merge_state in {"dirty", "behind"}:
-            state = "blocked_update_or_conflicts"
-            action = "update_branch_or_resolve_conflicts"
-        elif merge_state == "unknown":
-            state = "blocked_unknown_merge_state"
-            action = "refresh_pr_merge_state"
+            state, action = "merged", "no_action"
+        elif pr.get("state") == "closed":
+            state, action = "closed_unmerged", "reopen_or_drop"
         else:
-            state = "blocked_merge_state"
-            action = f"inspect_merge_state:{merge_state}"
+            review_comments, issue_comments = await asyncio.gather(
+                self.list_pr_review_comments(repo, pr_number),
+                self.list_pr_issue_comments(repo, pr_number),
+                return_exceptions=True,  # these are advisory and cannot stop readiness
+            )
+            if isinstance(review_comments, list):
+                actionable_comments = len(review_comments)
+            if isinstance(issue_comments, list):
+                copilot_note = _latest_copilot_review_note(
+                    issue_comments, head_sha=pr.get("head_sha", ""),
+                )
+            if pr.get("draft") or merge_state == "draft":
+                state, action = "blocked_draft", "mark_ready_for_review"
+            elif merge_state in {"dirty", "behind"}:
+                state, action = "blocked_update_or_conflicts", "update_branch_or_resolve_conflicts"
+            elif gate.mode == "blocking" and not gate.admitted:
+                if "changes_requested" in gate.reasons:
+                    state, action = "needs_fixes", "address_changes_requested"
+                else:
+                    state, action = "blocked_review_gate", "obtain_current_independent_review"
+            elif merge_state in {"clean", "unstable", "has_hooks"}:
+                state, action = "ready_normal_merge", "merge"
+            elif merge_state == "blocked":
+                state, action = "blocked_branch_policy", "satisfy_branch_policy"
+            elif merge_state == "unknown":
+                state, action = "blocked_unknown_merge_state", "refresh_pr_merge_state"
+            else:
+                state, action = "blocked_merge_state", f"inspect_merge_state:{merge_state}"
 
         return GithubPRReadiness(
             state=state,
             recommended_action=action,
-            copilot_verdict=copilot_verdict,
-            latest_copilot_comment=copilot_comment,
+            latest_copilot_comment=copilot_note,
             actionable_comments=actionable_comments,
-            review_decision="unknown",
             merge_state=merge_state,
             head_ref=pr.get("head", ""),
             head_sha=pr.get("head_sha", ""),
             url=pr.get("html_url", ""),
+            review_gate=gate.to_dict(),
         )
 
     async def create_pr(
@@ -737,12 +732,14 @@ class GithubClient:
 
     async def merge_pr(
         self, repo: str, pr_number: int, *,
+        expected_head_sha: str,
         method: str = "squash",
         commit_title: str | None = None,
         commit_message: str | None = None,
         admin_bypass: bool = False,
     ) -> dict:
         """Merge a PR. ``method`` is ``merge|squash|rebase``.
+        GitHub atomically compares ``expected_head_sha`` against the PR head.
 
         **On branch protection:** the REST merge endpoint doesn't have a
         literal "admin bypass" flag — bypass happens server-side if the
@@ -755,9 +752,11 @@ class GithubClient:
         :class:`GithubMergeBlockedError` with a clear cause rather than
         surfacing GitHub's 405 as a generic error.
         """
+        if not _GIT_SHA.fullmatch(expected_head_sha):
+            raise GithubClientError("merge_pr requires a full expected head SHA")
         owner, name = self._split_repo(repo)
         kwargs: dict = {"owner": owner, "repo": name, "pull_number": pr_number,
-                        "merge_method": method}
+                        "merge_method": method, "sha": expected_head_sha}
         if commit_title:
             kwargs["commit_title"] = commit_title
         if commit_message:
@@ -771,12 +770,11 @@ class GithubClient:
             status = getattr(getattr(e, "response", None), "status_code", None)
             if status == 405:
                 raise GithubMergeBlockedError(
-                    f"merge_pr({repo}#{pr_number}): branch protection rejected the merge. "
-                    f"Pass admin_bypass=True if this is intentional and the token has bypass permission."
+                    f"merge_pr({repo}#{pr_number}): branch protection rejected the merge."
                 ) from e
             if status == 409:
                 raise GithubMergeConflictError(
-                    f"merge_pr({repo}#{pr_number}): PR has conflicts or base has moved. Rebase and retry."
+                    f"merge_pr({repo}#{pr_number}): PR has conflicts or the revision has moved."
                 ) from e
             raise GithubClientError(f"merge_pr({repo}#{pr_number}): {e}") from e
 
@@ -835,8 +833,8 @@ class GithubClient:
         return owner, name
 
 
-def _latest_copilot_clear_comment(comments: list[dict], *, head_sha: str = "") -> str:
-    """Return latest Copilot clear comment body for the current head, if any."""
+def _latest_copilot_review_note(comments: list[dict], *, head_sha: str = "") -> str:
+    """Return a phrase-bearing comment as an advisory note, never a verdict."""
     clear_markers = (
         "no additional blocking",
         "no blocking issue",
@@ -872,11 +870,8 @@ def is_copilot_login(login: str) -> bool:
     """Does ``login`` match any known Copilot auth variant?
 
     Public helper — the single source of truth for Copilot-identity
-    matching across developer. Callers include
-    :func:`_latest_copilot_clear_comment` (local), the readiness gate
-    in :meth:`GithubClient.pr_readiness` (local), and
-    :func:`developer.pr_watcher.comment_looks_like_bot_verdict`
-    (cross-module).
+    matching across the advisory note collector and PR watcher. Admission
+    deliberately uses separate authoring-bot and voting identities.
 
     Keeping the set in one place means a new Copilot variant only needs
     to be added once. The historical private name (``_is_copilot_login``)
