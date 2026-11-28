@@ -32,6 +32,7 @@ from khonliang_bus import (
     WelcomeEntryPoint,
     handler,
 )
+from khonliang_bus.store_client import StoreClient, StoreError
 
 from developer import fr_drafting
 from developer import integration_scan
@@ -4784,7 +4785,6 @@ class DeveloperAgent(BaseAgent):
             raise
 
         artifact_ref = await self._persist_run_tests_artifact(
-            backend=config.artifacts.backend,
             project=project, cwd=str(cwd), target=target, result=result,
         )
 
@@ -4804,13 +4804,11 @@ class DeveloperAgent(BaseAgent):
         }
 
     async def _persist_run_tests_artifact(
-        self, *, backend: str, project: str, cwd: str, target: str, result,
+        self, *, project: str, cwd: str, target: str, result,
     ) -> dict[str, Any]:
         """Return the raw output ref, or a null ID if persistence fails.
 
-        The pytest result remains useful without the artifact. Store mode
-        also reports the typed failure to callers; bus mode keeps its
-        legacy best-effort response.
+        A typed Store failure leaves the pytest result available to callers.
         """
         from developer.git_client import GitClient, GitClientError
 
@@ -4837,43 +4835,20 @@ class DeveloperAgent(BaseAgent):
                 "exceeds_read_cap": len(raw) > _STORE_READ_CAP_CHARS,
             },
         }
-        if backend == "store":
-            # Keep the compatibility path usable with the previous SDK.
-            from khonliang_bus.store_client import StoreClient, StoreError
-
-            client = StoreClient(self, timeout=_RUN_TESTS_ARTIFACT_TIMEOUT)
-            try:
-                created = await client.artifact_create(**artifact)
-            except StoreError as exc:
-                logger.warning("run_tests: pytest_output artifact persistence failed (%s): %s",
-                               exc.code, exc)
-                return {
-                    "artifact_id": None,
-                    "artifact_error": {"code": exc.code, "message": str(exc)},
-                }
-            # This response ref is transient; Developer does not retain it.
-            return {"artifact_id": created["id"]}
-
+        client = StoreClient(self, timeout=_RUN_TESTS_ARTIFACT_TIMEOUT)
         try:
-            resp = await self.request(
-                agent_type="store",
-                operation="artifact_create",
-                args=artifact,
-                timeout=_RUN_TESTS_ARTIFACT_TIMEOUT,
-            )
-        except Exception as exc:  # bus unreachable / transport error
+            created = await client.artifact_create(**artifact)
+        except StoreError as exc:
             logger.warning(
-                "run_tests: pytest_output artifact persistence skipped "
-                "(store unreachable): %s", exc,
+                "run_tests: pytest_output artifact persistence failed (%s): %s",
+                exc.code, exc,
             )
-            return {"artifact_id": None}
-        payload = _unwrap(resp)
-        if not isinstance(payload, dict) or "error" in payload:
-            logger.warning(
-                "run_tests: pytest_output artifact persistence failed: %s", payload,
-            )
-            return {"artifact_id": None}
-        return {"artifact_id": payload.get("id") or (payload.get("artifact") or {}).get("id")}
+            return {
+                "artifact_id": None,
+                "artifact_error": {"code": exc.code, "message": str(exc)},
+            }
+        # This response ref is transient; Developer does not retain it.
+        return {"artifact_id": created["id"]}
 
     # -- tracking infrastructure (Phase 1: CRUD-only) --
     #

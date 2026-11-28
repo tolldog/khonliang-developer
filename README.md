@@ -99,16 +99,12 @@ developer's configured database.
 
 ### Test output artifacts
 
-`artifacts.backend: bus` is the default and preserves the existing
-best-effort artifact route. Once Store is authoritative and the installed
-`khonliang-bus-lib` includes `khonliang_bus.store_client`, set
-`artifacts.backend: store` to send `pytest_output` directly to `store-primary`
-through the typed client.
+`run_tests` writes `pytest_output` to Store through the typed client in
+`khonliang-bus-lib`.
 
-`run_tests` still returns the pytest digest and an `artifact_id` containing
-the Store-issued `art_` ID. On a Store write failure, it returns the digest
-with `artifact_id: null` and `artifact_error: {code, message}` without retrying
-or falling back to the legacy route. The returned reference is transient;
+The response includes the pytest digest and the Store-issued `artifact_id`.
+On a Store write failure, it returns the digest with `artifact_id: null` and
+`artifact_error: {code, message}`. The returned reference is transient;
 Developer does not persist it or place a retention hold.
 
 ## Repo Boundary
@@ -124,7 +120,8 @@ The first repo-level execution checklist for that model lives in
 integration modes, config-hygiene state, and ordered migration targets.
 
 - `khonliang-bus-lib` provides the agent SDK and skill contracts.
-- `khonliang-bus` provides the long-running bus service and artifact routing.
+- `khonliang-bus` routes requests to registered agents.
+- `khonliang-store` owns artifact storage and retrieval.
 - `khonliang-researcher-lib` provides reusable research primitives.
 - `khonliang-researcher` ingests papers, feeds, repos, and ideas.
 - `khonliang-developer` owns FRs, work units, specs, tests, Git/GitHub, and

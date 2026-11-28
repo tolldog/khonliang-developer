@@ -6,7 +6,10 @@ import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from khonliang_bus import store_client
 from khonliang_bus.testing import AgentTestHarness
+
+from developer import agent as developer_agent
 from developer.agent import DeveloperAgent
 
 
@@ -5388,140 +5391,29 @@ def _fake_run_result(*, raw_output="collected 1 item\n1 passed in 0.01s\n",
     )
 
 
-@pytest.mark.asyncio
-async def test_run_tests_persists_pytest_output_as_store_artifact(harness, monkeypatch):
-    from developer import tests_runner
-
-    fake_result = _fake_run_result()
-
-    async def fake_run_pytest(*, cwd, target, timeout_s):
-        return fake_result
-
-    monkeypatch.setattr(tests_runner, "run_pytest", fake_run_pytest)
-
-    captured = {}
-
-    async def mock_request(**kwargs):
-        captured.update(kwargs)
-        assert kwargs["agent_type"] == "store"
-        assert kwargs["operation"] == "artifact_create"
-        return {"result": {"id": "art_abc123"}}
-
-    harness.agent.request = mock_request
-    result = await harness.call("run_tests", {"project": "developer"})
-
-    assert result["artifact_id"] == "art_abc123"
-    store_args = captured["args"]
-    assert store_args["kind"] == "pytest_output"
-    assert store_args["content"] == fake_result.raw_output
-    assert store_args["content_type"] == "text/plain"
-    assert store_args["metadata"]["project"] == "developer"
-    assert store_args["metadata"]["passed"] == 1
-    assert store_args["metadata"]["failed"] == 0
-    assert store_args["metadata"]["raw_chars"] == len(fake_result.raw_output)
-    assert store_args["metadata"]["exceeds_read_cap"] is False
-    # digest is still returned in the same shape as before.
-    assert "digest" in result
-    # Codex review on PR #92: bound with a short explicit timeout, not
-    # the bus client's 30s default, so a down/slow store can't stall
-    # run_tests's return. 2.0 (not 5.0) because BaseAgent.request adds
-    # a fixed 5s read slack on top — round 2 finding: 5.0 here would
-    # actually allow ~10s, not the intended ~5s worst case.
-    assert captured["timeout"] == 2.0
-
-
-@pytest.mark.asyncio
-async def test_run_tests_flags_exceeds_read_cap_for_large_output(harness, monkeypatch):
-    from developer import tests_runner
-
-    big_output = "x" * 20_001
-    fake_result = _fake_run_result(raw_output=big_output)
-
-    async def fake_run_pytest(*, cwd, target, timeout_s):
-        return fake_result
-
-    monkeypatch.setattr(tests_runner, "run_pytest", fake_run_pytest)
-
-    captured = {}
-
-    async def mock_request(**kwargs):
-        captured.update(kwargs)
-        return {"result": {"id": "art_big"}}
-
-    harness.agent.request = mock_request
-    result = await harness.call("run_tests", {"project": "developer"})
-
-    assert result["artifact_id"] == "art_big"
-    assert captured["args"]["metadata"]["exceeds_read_cap"] is True
-
-
-@pytest.mark.asyncio
-async def test_run_tests_store_unreachable_does_not_fail_the_run(harness, monkeypatch):
-    """Persistence is best-effort: a store failure must not fail run_tests
-    itself, and the digest/summary fields still come back unchanged."""
-    from developer import tests_runner
-
-    fake_result = _fake_run_result(passed=0, failed=1)
-
-    async def fake_run_pytest(*, cwd, target, timeout_s):
-        return fake_result
-
-    monkeypatch.setattr(tests_runner, "run_pytest", fake_run_pytest)
-
-    async def failing_request(**kwargs):
-        raise ConnectionError("store unreachable")
-
-    harness.agent.request = failing_request
-    result = await harness.call("run_tests", {"project": "developer"})
-
-    assert result["artifact_id"] is None
-    assert result["failed"] == 1
-    assert "digest" in result
-
-
-@pytest.mark.asyncio
-async def test_run_tests_store_error_envelope_yields_none_artifact_id(harness, monkeypatch):
-    from developer import tests_runner
-
-    fake_result = _fake_run_result()
-
-    async def fake_run_pytest(*, cwd, target, timeout_s):
-        return fake_result
-
-    monkeypatch.setattr(tests_runner, "run_pytest", fake_run_pytest)
-
-    async def mock_request(**kwargs):
-        return {"result": {"error": "kind is required"}}
-
-    harness.agent.request = mock_request
-    result = await harness.call("run_tests", {"project": "developer"})
-
-    assert result["artifact_id"] is None
-
-
 @pytest.fixture
-def run_tests_store_harness(temp_config_file, monkeypatch):
-    store_client = pytest.importorskip("khonliang_bus.store_client")
-
-    cfg = temp_config_file({"artifacts": {"backend": "store"}})
-    harness = AgentTestHarness(DeveloperAgent, config_path=str(cfg))
+def run_tests_store_harness(harness, monkeypatch):
     request = AsyncMock(side_effect=AssertionError("unexpected direct Bus request"))
     monkeypatch.setattr(harness.agent, "request", request)
     fake_client = Mock(spec_set=store_client.StoreClient)
     factory = Mock(return_value=fake_client)
-    monkeypatch.setattr(store_client, "StoreClient", factory)
+    monkeypatch.setattr(developer_agent, "StoreClient", factory)
     return harness, fake_client, factory
 
 
 @pytest.mark.asyncio
-async def test_run_tests_store_backend_persists_unchanged_payload(
-    run_tests_store_harness, monkeypatch,
+@pytest.mark.parametrize(("raw_output", "exceeds_read_cap"), [
+    ("collected 1 item\n1 passed in 0.01s\n", False),
+    ("é\r\n" * 7_000, True),
+])
+async def test_run_tests_persists_pytest_output_as_store_artifact(
+    run_tests_store_harness, monkeypatch, raw_output, exceeds_read_cap,
 ):
     from developer import tests_runner
     from developer.git_client import GitClient
 
     harness, client, factory = run_tests_store_harness
-    fake_result = _fake_run_result(raw_output="é\r\n" * 7_000)
+    fake_result = _fake_run_result(raw_output=raw_output)
     monkeypatch.setattr(tests_runner, "run_pytest", AsyncMock(return_value=fake_result))
     monkeypatch.setattr(GitClient, "rev_parse", lambda self, ref: "0123456789abcdef")
     client.artifact_create.return_value = {"id": "art_store_issued"}
@@ -5547,7 +5439,7 @@ async def test_run_tests_store_backend_persists_unchanged_payload(
             "errors": 0,
             "timed_out": False,
             "raw_chars": len(fake_result.raw_output),
-            "exceeds_read_cap": True,
+            "exceeds_read_cap": exceeds_read_cap,
         },
     )
     client.artifact_hold.assert_not_called()
@@ -5563,11 +5455,10 @@ async def test_run_tests_store_backend_persists_unchanged_payload(
     ("StoreNotFound", "not_found"),
     ("StoreHeld", "held"),
 ])
-async def test_run_tests_store_backend_surfaces_typed_failure(
+async def test_run_tests_surfaces_typed_store_failure(
     run_tests_store_harness, monkeypatch, error_class, code,
 ):
     from developer import tests_runner
-    from khonliang_bus import store_client
 
     harness, client, _ = run_tests_store_harness
     fake_result = _fake_run_result(passed=0, failed=1)

@@ -27,7 +27,8 @@ connections.
 ```
 INFRASTRUCTURE (services)
 ├─ khonliang-scheduler  — LLM inference scheduling
-└─ khonliang-bus        — agent bus service, service registry, artifacts, MCP adapter
+├─ khonliang-bus        — agent bus service, service registry, MCP adapter
+└─ khonliang-store      — artifact storage and retrieval
 
 LIBRARIES (Python)
 ├─ khonliang            — agents, MCP transport, stores, consensus
@@ -43,8 +44,8 @@ AGENTS/APPS
 
 - **khonliang** = library. Agent primitives. Don't reimplement.
 - **khonliang-bus** = service. Use bus-lib and bus tools for registration,
-  request/reply, artifacts, and cross-agent coordination. Don't reinvent
-  messaging.
+  request/reply, and cross-agent coordination. Don't reinvent messaging.
+  Use the typed Store client in bus-lib to write and retrieve artifacts.
 - **researcher-lib** = library. Use its evaluation primitives (best-of-N, idea parsing, relevance, graph). Don't duplicate.
 - **researcher** = sibling agent/app. Ingestion authority. Talk through the bus
   for on-demand corpus operations. Don't ingest papers yourself.
@@ -84,7 +85,7 @@ When in doubt: if it's about producing artifacts (specs, code, FRs, worktrees), 
 
 ### Cross-app integration
 - Register skills with khonliang-bus.
-- Use bus artifacts for large outputs, test logs, diffs, specs, and handoffs.
+- Write raw `run_tests` output to Store and return its reference with the digest.
 - Publish developer lifecycle events.
 - Request on-demand evidence from researcher when evaluating specs or work
   units.
@@ -96,7 +97,6 @@ When in doubt: if it's about producing artifacts (specs, code, FRs, worktrees), 
 - Keep developer as the FR lifecycle authority. Researcher should not retain
   active FR ownership paths.
 - Prefer bus-mediated agent skills over direct sibling MCP calls.
-- Store large command/test/git outputs as artifacts and return compact refs.
 - Use `create_session_checkpoint` before long idle breaks or handoff, then
   `resume_session_checkpoint` to relaunch from durable state.
 - Use `audit_repo_hygiene` before cleanup work and `apply_repo_hygiene_plan`
