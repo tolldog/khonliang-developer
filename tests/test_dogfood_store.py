@@ -658,12 +658,13 @@ def _make_agent(pipeline):
     return agent
 
 
-def test_triage_dogfood_promote_to_bug_round_trip(pipeline):
+@pytest.mark.parametrize("project", ["alpha", "beta"])
+def test_triage_dogfood_promote_to_bug_round_trip(pipeline, project):
     """observation → promoted → bug exists → dog.promoted_to has bug_id."""
     agent = _make_agent(pipeline)
     dog = pipeline.dogfood.log_dogfood(
         "captured friction", kind=DOGFOOD_KIND_FRICTION, target="developer",
-        observed_at=9_999_999_999.0,
+        observed_at=9_999_999_999.0, project=project,
     )
     original_observation = dog.observation
     result = _run(agent.handle_triage_dogfood({
@@ -674,6 +675,7 @@ def test_triage_dogfood_promote_to_bug_round_trip(pipeline):
     assert result["bug_id"].startswith("bug_developer_")
     bug = pipeline.bugs.get_bug(result["bug_id"])
     assert bug is not None
+    assert bug.project == project
     assert "captured friction" in bug.description
     # Observation must survive verbatim in the source dogfood row.
     dog_after = pipeline.dogfood.get_dogfood(dog.id)
@@ -681,11 +683,12 @@ def test_triage_dogfood_promote_to_bug_round_trip(pipeline):
     assert result["bug_id"] in dog_after.promoted_to
 
 
-def test_triage_dogfood_promote_to_fr_round_trip(pipeline):
+@pytest.mark.parametrize("project", ["alpha", "beta"])
+def test_triage_dogfood_promote_to_fr_round_trip(pipeline, project):
     agent = _make_agent(pipeline)
     dog = pipeline.dogfood.log_dogfood(
         "friction worth an FR", kind=DOGFOOD_KIND_UX, target="developer",
-        observed_at=9_999_999_998.0,
+        observed_at=9_999_999_998.0, project=project,
     )
     result = _run(agent.handle_triage_dogfood({
         "dog_id": dog.id,
@@ -695,6 +698,7 @@ def test_triage_dogfood_promote_to_fr_round_trip(pipeline):
     assert result["fr_id"].startswith("fr_developer_")
     fr = pipeline.frs.get(result["fr_id"])
     assert fr is not None
+    assert fr.project == project
     # FR description references the source dog id (provenance).
     assert dog.id in fr.description
     dog_after = pipeline.dogfood.get_dogfood(dog.id)

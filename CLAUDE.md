@@ -111,6 +111,9 @@ chained bash `git add/commit/push` for any mutating sequence. The composite
 fails fast on branch mismatch (cwd-vs-declared), refuses wildcard staging,
 and refuses protected-branch targets — closing the wrong-cwd trap that
 landed Episode 19's mis-routed direct-to-main push.
+Paths are relative to the worktree root unless absolute. The composite
+refuses if any already-staged path is outside the requested files and
+directories, leaving the index and HEAD untouched.
 
 `git_push`, `git_commit`, and `git_stage` ship with the same guards in
 isolation: `allow_main=False` for protected-branch refusal, `branch_hint`

@@ -896,6 +896,10 @@ class GitClient:
         need it, call ``stage(["."], allow_all=True)`` then
         ``commit`` / ``push`` directly.
 
+        Paths are relative to the worktree root unless absolute, as in
+        ``stage()``. Before staging, refuses any staged change outside the
+        requested files and directories, leaving the index and HEAD untouched.
+
         Returns ``{"commit": GitCommit-as-dict, "push": push-result}``.
         """
         # Validate every arg up front so a guard failure can't
@@ -923,6 +927,35 @@ class GitClient:
                 f"branch mismatch: pr_commit_push expects {branch!r}, "
                 f"cwd is on {current!r}. Switch branches or correct "
                 f"the call so the commit lands where the message says."
+            )
+        repo = self._get_repo()
+        root = Path(repo.working_tree_dir or self.cwd)
+        requested = {
+            Path(os.path.relpath(root / p, root)).as_posix()
+            for p in paths if isinstance(p, str) and p.strip()
+        }
+        directory_prefixes = tuple(
+            f"{p}/" for p in requested
+            if (root / p).is_dir() and not (root / p).is_symlink()
+        )
+        try:
+            # Compare the index commit() will use, without refreshing it.
+            # Treat renames as a deletion and an addition to check both paths.
+            staged = repo.git.diff(
+                "--cached", "--no-renames", "--ignore-submodules=none",
+                "--name-only", "-z", "--",
+                env={"GIT_INDEX_FILE": repo.index.path}, stdout_as_string=False,
+            )
+        except Exception as e:
+            raise GitClientError(f"could not inspect staged paths: {e}") from e
+        staged_paths = {os.fsdecode(p) for p in staged.split(b"\0") if p}
+        outside = sorted(
+            p for p in staged_paths - requested if not p.startswith(directory_prefixes)
+        )
+        if outside:
+            raise GitGuardError(
+                f"pr_commit_push refused: staged paths outside requested paths: "
+                f"{outside!r}. Include them explicitly or unstage them first."
             )
         self.stage(paths)
         commit = self.commit(
