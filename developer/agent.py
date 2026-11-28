@@ -103,6 +103,9 @@ logger = logging.getLogger(__name__)
 # truncation, without importing the store package as a dependency.
 _STORE_READ_CAP_CHARS = 20_000
 
+# BaseAgent.request adds 5s of HTTP read slack to this skill timeout.
+_RUN_TESTS_ARTIFACT_TIMEOUT = 2.0
+
 
 def _unwrap(envelope: Any) -> Any:
     """Pull the inner payload from a bus request envelope.
@@ -4780,7 +4783,8 @@ class DeveloperAgent(BaseAgent):
             await self.report_gap("run_tests", f"pytest launch failed in {cwd}: {e}")
             raise
 
-        artifact_id = await self._persist_run_tests_artifact(
+        artifact_ref = await self._persist_run_tests_artifact(
+            backend=config.artifacts.backend,
             project=project, cwd=str(cwd), target=target, result=result,
         )
 
@@ -4796,23 +4800,17 @@ class DeveloperAgent(BaseAgent):
             "timed_out": result.timed_out,
             "parsed": result.parsed,
             "digest": tests_runner.format_response(result, detail=detail),
-            "artifact_id": artifact_id,
+            **artifact_ref,
         }
 
     async def _persist_run_tests_artifact(
-        self, *, project: str, cwd: str, target: str, result,
-    ) -> str | None:
-        """Best-effort: stage raw pytest output as a store artifact.
+        self, *, backend: str, project: str, cwd: str, target: str, result,
+    ) -> dict[str, Any]:
+        """Return the raw output ref, or a null ID if persistence fails.
 
-        Returns the new artifact id, or ``None`` when the store is
-        unreachable / errors — persistence is secondary to the test run
-        itself, so a store failure must never fail run_tests. Uses a
-        short explicit timeout (not the bus client's 30s default) so a
-        down/slow store degrades run_tests's return time by a few
-        seconds, not tens of seconds. ``BaseAgent.request`` adds a fixed
-        5s read slack on top of whatever ``timeout`` it's given (Codex
-        round 2 on PR #92), so passing 2.0 here bounds the actual worst
-        case at ~7s, not the naively-expected 5s.
+        The pytest result remains useful without the artifact. Store mode
+        also reports the typed failure to callers; bus mode keeps its
+        legacy best-effort response.
         """
         from developer.git_client import GitClient, GitClientError
 
@@ -4822,42 +4820,60 @@ class DeveloperAgent(BaseAgent):
             short_sha = "unknown"
 
         raw = result.raw_output
+        artifact = {
+            "kind": "pytest_output",
+            "title": f"{project} @ {short_sha}"[:200],
+            "content": raw,
+            "content_type": "text/plain",
+            "producer": getattr(self, "agent_id", "developer"),
+            "metadata": {
+                "project": project,
+                "target": target,
+                "passed": result.passed,
+                "failed": result.failed,
+                "errors": result.errors,
+                "timed_out": result.timed_out,
+                "raw_chars": len(raw),
+                "exceeds_read_cap": len(raw) > _STORE_READ_CAP_CHARS,
+            },
+        }
+        if backend == "store":
+            # Keep the compatibility path usable with the previous SDK.
+            from khonliang_bus.store_client import StoreClient, StoreError
+
+            client = StoreClient(self, timeout=_RUN_TESTS_ARTIFACT_TIMEOUT)
+            try:
+                created = await client.artifact_create(**artifact)
+            except StoreError as exc:
+                logger.warning("run_tests: pytest_output artifact persistence failed (%s): %s",
+                               exc.code, exc)
+                return {
+                    "artifact_id": None,
+                    "artifact_error": {"code": exc.code, "message": str(exc)},
+                }
+            # This response ref is transient; Developer does not retain it.
+            return {"artifact_id": created["id"]}
+
         try:
             resp = await self.request(
                 agent_type="store",
                 operation="artifact_create",
-                args={
-                    "kind": "pytest_output",
-                    "title": f"{project} @ {short_sha}"[:200],
-                    "content": raw,
-                    "content_type": "text/plain",
-                    "producer": getattr(self, "agent_id", "developer"),
-                    "metadata": {
-                        "project": project,
-                        "target": target,
-                        "passed": result.passed,
-                        "failed": result.failed,
-                        "errors": result.errors,
-                        "timed_out": result.timed_out,
-                        "raw_chars": len(raw),
-                        "exceeds_read_cap": len(raw) > _STORE_READ_CAP_CHARS,
-                    },
-                },
-                timeout=2.0,
+                args=artifact,
+                timeout=_RUN_TESTS_ARTIFACT_TIMEOUT,
             )
         except Exception as exc:  # bus unreachable / transport error
             logger.warning(
                 "run_tests: pytest_output artifact persistence skipped "
                 "(store unreachable): %s", exc,
             )
-            return None
+            return {"artifact_id": None}
         payload = _unwrap(resp)
         if not isinstance(payload, dict) or "error" in payload:
             logger.warning(
                 "run_tests: pytest_output artifact persistence failed: %s", payload,
             )
-            return None
-        return payload.get("id") or (payload.get("artifact") or {}).get("id")
+            return {"artifact_id": None}
+        return {"artifact_id": payload.get("id") or (payload.get("artifact") or {}).get("id")}
 
     # -- tracking infrastructure (Phase 1: CRUD-only) --
     #

@@ -97,6 +97,20 @@ Important boundaries:
 The pipeline refuses to start if its stores point anywhere other than
 developer's configured database.
 
+### Test output artifacts
+
+`artifacts.backend: bus` is the default and preserves the existing
+best-effort artifact route. Once Store is authoritative and the installed
+`khonliang-bus-lib` includes `khonliang_bus.store_client`, set
+`artifacts.backend: store` to send `pytest_output` directly to `store-primary`
+through the typed client.
+
+`run_tests` still returns the pytest digest and an `artifact_id` containing
+the Store-issued `art_` ID. On a Store write failure, it returns the digest
+with `artifact_id: null` and `artifact_error: {code, message}` without retrying
+or falling back to the legacy route. The returned reference is transient;
+Developer does not persist it or place a retention hold.
+
 ## Repo Boundary
 
 The functional boundary model for the whole khonliang ecosystem lives in

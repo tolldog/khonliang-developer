@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from khonliang_bus.testing import AgentTestHarness
@@ -5496,3 +5497,88 @@ async def test_run_tests_store_error_envelope_yields_none_artifact_id(harness, m
     result = await harness.call("run_tests", {"project": "developer"})
 
     assert result["artifact_id"] is None
+
+
+@pytest.fixture
+def run_tests_store_harness(temp_config_file, monkeypatch):
+    store_client = pytest.importorskip("khonliang_bus.store_client")
+
+    cfg = temp_config_file({"artifacts": {"backend": "store"}})
+    harness = AgentTestHarness(DeveloperAgent, config_path=str(cfg))
+    request = AsyncMock(side_effect=AssertionError("unexpected direct Bus request"))
+    monkeypatch.setattr(harness.agent, "request", request)
+    fake_client = Mock(spec_set=store_client.StoreClient)
+    factory = Mock(return_value=fake_client)
+    monkeypatch.setattr(store_client, "StoreClient", factory)
+    return harness, fake_client, factory
+
+
+@pytest.mark.asyncio
+async def test_run_tests_store_backend_persists_unchanged_payload(
+    run_tests_store_harness, monkeypatch,
+):
+    from developer import tests_runner
+    from developer.git_client import GitClient
+
+    harness, client, factory = run_tests_store_harness
+    fake_result = _fake_run_result(raw_output="é\r\n" * 7_000)
+    monkeypatch.setattr(tests_runner, "run_pytest", AsyncMock(return_value=fake_result))
+    monkeypatch.setattr(GitClient, "rev_parse", lambda self, ref: "0123456789abcdef")
+    client.artifact_create.return_value = {"id": "art_store_issued"}
+    target = "tests/test_config.py"
+
+    result = await harness.call("run_tests", {"project": "developer", "target": target})
+
+    assert result["artifact_id"] == "art_store_issued"
+    assert "artifact_error" not in result
+    assert result["digest"] == tests_runner.format_response(fake_result)
+    factory.assert_called_once_with(harness.agent, timeout=2.0)
+    client.artifact_create.assert_awaited_once_with(
+        kind="pytest_output",
+        title="developer @ 0123456789ab",
+        content=fake_result.raw_output,
+        content_type="text/plain",
+        producer=harness.agent.agent_id,
+        metadata={
+            "project": "developer",
+            "target": target,
+            "passed": 1,
+            "failed": 0,
+            "errors": 0,
+            "timed_out": False,
+            "raw_chars": len(fake_result.raw_output),
+            "exceeds_read_cap": True,
+        },
+    )
+    client.artifact_hold.assert_not_called()
+    harness.agent.request.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error_class", "code"), [
+    ("StoreUnavailable", "unavailable"),
+    ("StoreCapacity", "capacity"),
+    ("StoreInvalid", "invalid"),
+    ("StoreConflict", "conflict"),
+    ("StoreNotFound", "not_found"),
+    ("StoreHeld", "held"),
+])
+async def test_run_tests_store_backend_surfaces_typed_failure(
+    run_tests_store_harness, monkeypatch, error_class, code,
+):
+    from developer import tests_runner
+    from khonliang_bus import store_client
+
+    harness, client, _ = run_tests_store_harness
+    fake_result = _fake_run_result(passed=0, failed=1)
+    monkeypatch.setattr(tests_runner, "run_pytest", AsyncMock(return_value=fake_result))
+    client.artifact_create.side_effect = getattr(store_client, error_class)("write failed")
+
+    result = await harness.call("run_tests", {"project": "developer"})
+
+    assert result["artifact_id"] is None
+    assert result["artifact_error"] == {"code": code, "message": "write failed"}
+    assert result["failed"] == 1
+    assert result["digest"] == tests_runner.format_response(fake_result)
+    client.artifact_create.assert_awaited_once()
+    harness.agent.request.assert_not_called()

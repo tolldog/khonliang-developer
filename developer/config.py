@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -70,6 +70,13 @@ class BusConfig:
 
 
 @dataclass
+class ArtifactsConfig:
+    """Rollout setting for Developer's artifact producer."""
+
+    backend: Literal["bus", "store"] = "bus"
+
+
+@dataclass
 class ResearcherMCPConfig:
     """How to reach researcher for evidence/context calls."""
 
@@ -114,6 +121,7 @@ class Config:
     researcher_mcp: ResearcherMCPConfig
     raw: dict[str, Any]  # original (resolved) dict — preserved for downstream consumers
     review_gate: ReviewGateConfig = field(default_factory=ReviewGateConfig)
+    artifacts: ArtifactsConfig = field(default_factory=ArtifactsConfig)
 
     @classmethod
     def load(cls, path: str | Path) -> "Config":
@@ -192,6 +200,7 @@ class Config:
         # --- integration blocks --------------------------------------------
         models = _parse_models(data.get("models"))
         bus = _parse_bus(data.get("bus"))
+        artifacts = _parse_artifacts(data.get("artifacts", {}))
         researcher_mcp = _parse_researcher_mcp(data.get("researcher_mcp"))
         review_gate = _parse_review_gate(data, config_dir)
 
@@ -204,6 +213,7 @@ class Config:
             projects=projects,
             models=models,
             bus=bus,
+            artifacts=artifacts,
             researcher_mcp=researcher_mcp,
             raw=data,
             review_gate=review_gate,
@@ -296,6 +306,15 @@ def _parse_bus(block: Any) -> BusConfig:
         raise ConfigError("'bus' block requires both 'url' and 'enabled' keys")
     enabled = bool(block["enabled"])
     return BusConfig(url=str(block["url"]), enabled=enabled)
+
+
+def _parse_artifacts(block: Any) -> ArtifactsConfig:
+    if not isinstance(block, dict):
+        raise ConfigError("'artifacts' must be a mapping")
+    backend = block.get("backend", "bus")
+    if backend not in ("bus", "store"):
+        raise ConfigError("'artifacts.backend' must be 'bus' or 'store'")
+    return ArtifactsConfig(backend=backend)
 
 
 def _parse_researcher_mcp(block: Any) -> ResearcherMCPConfig:

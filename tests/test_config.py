@@ -141,6 +141,27 @@ def test_load_accepts_bus_enabled_true(temp_config_file):
     assert config.bus.url == "http://x"
 
 
+@pytest.mark.parametrize(("settings", "expected"), [
+    ({}, "bus"),
+    ({"artifacts": {}}, "bus"),
+    ({"artifacts": {"backend": "bus"}}, "bus"),
+    ({"artifacts": {"backend": "store"}}, "store"),
+])
+def test_load_artifact_backend(temp_config_file, settings, expected):
+    assert Config.load(temp_config_file(settings)).artifacts.backend == expected
+
+
+@pytest.mark.parametrize("settings", [
+    {"artifacts": "store"},
+    {"artifacts": None},
+    {"artifacts": {"backend": "auto"}},
+    {"artifacts": {"backend": None}},
+])
+def test_load_rejects_invalid_artifact_backend(temp_config_file, settings):
+    with pytest.raises(ConfigError, match="artifacts"):
+        Config.load(temp_config_file(settings))
+
+
 def test_load_requires_researcher_mcp_block(temp_config_file):
     cfg = temp_config_file({"researcher_mcp": None})
     with pytest.raises(ConfigError, match="researcher_mcp"):
@@ -181,6 +202,7 @@ def test_load_example_config_file():
     example = Path(__file__).resolve().parent.parent / "config.example.yaml"
     config = Config.load(example)
     assert config.bus.enabled is False
+    assert config.artifacts.backend == "bus"
     assert config.researcher_mcp.transport == "stdio"
     assert "developer" in config.projects
     assert "reviewer" in config.projects
