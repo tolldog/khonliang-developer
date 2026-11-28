@@ -68,6 +68,11 @@ bus:
   url: http://localhost:8787
   enabled: false
 
+# Keep the existing artifact route until Store is authoritative. Set to
+# "store" to write run_tests output through the typed Store client.
+artifacts:
+  backend: bus
+
 # Compatibility block for legacy direct researcher MCP configuration. The
 # primary developer runtime uses bus.url for researcher evidence/context calls;
 # this block is retained in the example for schema/config compatibility only
