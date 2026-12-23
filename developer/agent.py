@@ -186,6 +186,7 @@ class DeveloperAgent(BaseAgent):
         # registry factory can do so before the first skill call.
         self._pr_watcher_registry = None
         self._paper_event_task: asyncio.Task | None = None
+        self._paper_event_subscriber_id = f"{self.agent_id}-paper-events"
         # Version is set by BaseAgent.__init__ via khonliang_bus.resolve_version
         # (pyproject walk → importlib.metadata → default). We used to duplicate
         # the metadata lookup here with a hardcoded "0.1.0" fallback, but that
@@ -442,9 +443,9 @@ class DeveloperAgent(BaseAgent):
             f"{self.bus_url}/v1/wait",
             json={
                 "topics": [_PAPER_STRUCK_TOPIC],
-                "subscriber_id": f"{self.agent_id}-paper-events",
+                "subscriber_id": self._paper_event_subscriber_id,
                 "timeout": 30,
-                "ack_on_return": True,
+                "ack_on_return": False,
             },
             timeout=35,
         )
@@ -469,8 +470,19 @@ class DeveloperAgent(BaseAgent):
         while True:
             try:
                 result = await self._wait_for_paper_event()
-                if result.get("status") == "matched" and result.get("event"):
-                    await self._handle_paper_event(result["event"])
+                if result.get("status") == "matched":
+                    event = result["event"]
+                    # A partial update is safe to retry: removed references are skipped.
+                    await self._handle_paper_event(event)
+                    response = await self._http.post(
+                        f"{self.bus_url}/v1/ack",
+                        json={
+                            "subscriber_id": self._paper_event_subscriber_id,
+                            "message_id": event["id"],
+                            "topic": event["topic"],
+                        },
+                    )
+                    response.raise_for_status()
             except asyncio.CancelledError:
                 raise
             except Exception:

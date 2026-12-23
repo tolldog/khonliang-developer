@@ -11,6 +11,7 @@ from developer.fr_store import FR_STATUS_ARCHIVED, FR_STATUS_COMPLETED, FR_STATU
 
 def _struck_event():
     return {
+        "id": 42,
         "topic": "research.paper.struck",
         "payload": {
             "entry_id": "paper-1",
@@ -72,7 +73,9 @@ async def test_paper_event_wait_dispatches_and_shutdown_cancels_poll(monkeypatch
     event["payload"]["requested_by"] = ""
 
     async def post(url, **kwargs):
-        if not polling_again.is_set() and client_post.await_count == 1:
+        if url.endswith("/ack"):
+            return httpx.Response(200, request=httpx.Request("POST", url))
+        if client_post.await_count == 1:
             return httpx.Response(
                 200, request=httpx.Request("POST", url),
                 json={"status": "matched", "event": event},
@@ -94,17 +97,75 @@ async def test_paper_event_wait_dispatches_and_shutdown_cancels_poll(monkeypatch
     monkeypatch.setattr(BaseAgent, "start", run_until_shutdown)
     await agent.start()
 
-    assert client_post.await_count == 2
-    for call in client_post.await_args_list:
+    first_wait, ack, next_wait = client_post.await_args_list
+    assert ack.args == ("http://bus.test/v1/ack",)
+    assert ack.kwargs["json"] == {
+        "subscriber_id": "developer-test-paper-events",
+        "message_id": 42,
+        "topic": "research.paper.struck",
+    }
+    for call in (first_wait, next_wait):
         assert call.args == ("http://bus.test/v1/wait",)
         assert call.kwargs["json"] == {
             "topics": ["research.paper.struck"],
             "subscriber_id": "developer-test-paper-events",
             "timeout": 30,
-            "ack_on_return": True,
+            "ack_on_return": False,
         }
     updated = pipeline.frs.get(fr.id)
     assert updated.backing_papers == []
     assert updated.notes_history[-1]["notes"] == (
         "backing paper paper-1 (Retracted results) struck from researcher corpus"
     )
+
+
+@pytest.mark.asyncio
+async def test_failed_handler_retries_before_ack_and_ignored_payload_is_acked(monkeypatch):
+    agent = DeveloperAgent(agent_id="developer-test", bus_url="http://bus.test")
+    event = _struck_event()
+    event["payload"] = None
+    calls = []
+    attempts = 0
+    backoffs = []
+    handle = agent._handle_paper_event
+
+    async def fail_once(received):
+        nonlocal attempts
+        assert received == event
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient store error")
+        await handle(received)
+
+    async def post(url, *, json, **kwargs):
+        endpoint = url.rsplit("/", 1)[1]
+        calls.append((endpoint, json))
+        if endpoint == "ack":
+            return httpx.Response(200, request=httpx.Request("POST", url))
+        if len(calls) == 4:
+            raise asyncio.CancelledError
+        return httpx.Response(
+            200, request=httpx.Request("POST", url),
+            json={"status": "matched", "event": event},
+        )
+
+    async def sleep(delay):
+        backoffs.append(delay)
+
+    monkeypatch.setattr(agent._http, "post", post)
+    monkeypatch.setattr(agent, "_handle_paper_event", fail_once)
+    monkeypatch.setattr("developer.agent.asyncio.sleep", sleep)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await agent._watch_paper_events()
+    finally:
+        await agent.shutdown()
+
+    assert attempts == 2
+    assert backoffs == [2]
+    assert [endpoint for endpoint, _ in calls] == ["wait", "wait", "ack", "wait"]
+    assert calls[2][1] == {
+        "subscriber_id": "developer-test-paper-events",
+        "message_id": 42,
+        "topic": "research.paper.struck",
+    }
