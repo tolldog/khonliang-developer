@@ -38,6 +38,9 @@ from developer import project_ecosystem as _project_ecosystem
 from developer.project_store import DEFAULT_PROJECT, ProjectDuplicateError
 
 
+_PAPER_STRUCK_TOPIC = "research.paper.struck"
+
+
 # Forward reference — `_parse_json_dict` is defined further down in this
 # module (lifecycle skills land ahead of it in source order). Imported via
 # late name-lookup at call time, so the forward reference is fine.
@@ -182,6 +185,8 @@ class DeveloperAgent(BaseAgent):
         # SQLite-schema-init cost, and so tests that replace the
         # registry factory can do so before the first skill call.
         self._pr_watcher_registry = None
+        self._paper_event_task: asyncio.Task | None = None
+        self._paper_event_subscriber_id = f"{self.agent_id}-paper-events"
         # Version is set by BaseAgent.__init__ via khonliang_bus.resolve_version
         # (pyproject walk → importlib.metadata → default). We used to duplicate
         # the metadata lookup here with a hardcoded "0.1.0" fallback, but that
@@ -412,21 +417,88 @@ class DeveloperAgent(BaseAgent):
                     "developer agent: pr watcher registry init failed; "
                     "rehydration skipped: %s", e,
                 )
-                return await super().start()
-        rehydrate_task = asyncio.create_task(
-            self._rehydrate_pr_watchers_when_ready(),
-            name="pr_watcher_rehydrate",
+        rehydrate_task = None
+        if self._pr_watcher_registry is not None:
+            rehydrate_task = asyncio.create_task(
+                self._rehydrate_pr_watchers_when_ready(),
+                name="pr_watcher_rehydrate",
+            )
+        self._paper_event_task = asyncio.create_task(
+            self._watch_paper_events(), name="paper_events",
         )
         try:
             await super().start()
         finally:
+            await self._stop_paper_events()
             # Ensure the rehydrate task never outlives the agent.
-            if not rehydrate_task.done():
+            if rehydrate_task is not None and not rehydrate_task.done():
                 rehydrate_task.cancel()
                 try:
                     await rehydrate_task
                 except (asyncio.CancelledError, Exception):
                     pass
+
+    async def _wait_for_paper_event(self) -> dict[str, Any]:
+        response = await self._http.post(
+            f"{self.bus_url}/v1/wait",
+            json={
+                "topics": [_PAPER_STRUCK_TOPIC],
+                "subscriber_id": self._paper_event_subscriber_id,
+                "timeout": 30,
+                "ack_on_return": False,
+            },
+            timeout=35,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def _handle_paper_event(self, event: dict[str, Any]) -> None:
+        if event.get("topic") != _PAPER_STRUCK_TOPIC:
+            return
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            return
+        entry_id = payload.get("entry_id")
+        if not isinstance(entry_id, str) or not entry_id:
+            return
+        note = f"backing paper {entry_id} ({payload.get('title', '')}) struck from researcher corpus"
+        if requested_by := payload.get("requested_by"):
+            note += f" by {requested_by}"
+        self.pipeline.frs.remove_backing_paper(entry_id, notes=note)
+
+    async def _watch_paper_events(self) -> None:
+        while True:
+            try:
+                result = await self._wait_for_paper_event()
+                if result.get("status") == "matched":
+                    event = result["event"]
+                    # A partial update is safe to retry: removed references are skipped.
+                    await self._handle_paper_event(event)
+                    response = await self._http.post(
+                        f"{self.bus_url}/v1/ack",
+                        json={
+                            "subscriber_id": self._paper_event_subscriber_id,
+                            "message_id": event["id"],
+                            "topic": event["topic"],
+                        },
+                    )
+                    response.raise_for_status()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("developer paper-event watcher failed")
+                await asyncio.sleep(2)
+
+    async def _stop_paper_events(self) -> None:
+        task = self._paper_event_task
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self._paper_event_task = None
 
     async def _rehydrate_pr_watchers_when_ready(self) -> None:
         """Wait until the bus connector is registered, then rehydrate.
@@ -474,6 +546,7 @@ class DeveloperAgent(BaseAgent):
         rows) is left intact, so a restart inherits the watchers via
         the DB rather than losing state on every signal.
         """
+        await self._stop_paper_events()
         if self._pr_watcher_registry is not None:
             try:
                 # Use a dedicated in-memory cancel so we don't DELETE the
