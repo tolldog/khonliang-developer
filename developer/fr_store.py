@@ -949,16 +949,26 @@ class FRStore:
             # Nothing to do — idempotent no-op. Don't bump updated_at.
             return fr
 
+        self._store_with_note(fr, notes or "edited in place")
+        return fr
+
+    def remove_backing_paper(self, entry_id: str, *, notes: str) -> None:
+        """Remove a struck reference even from terminal FRs, without redirecting."""
+        for fr in self.list(include_all=True, sort=False):
+            if entry_id not in fr.backing_papers:
+                continue
+            fr.backing_papers = [paper for paper in fr.backing_papers if paper != entry_id]
+            self._store_with_note(fr, notes)
+
+    def _store_with_note(self, fr: FR, notes: str) -> None:
         now = time.time()
-        history_note = notes or "edited in place"
         fr.notes_history.append({
             "at": now,
             "status": fr.status,
-            "notes": history_note,
+            "notes": notes,
         })
         fr.updated_at = now
         self._store(fr)
-        return fr
 
     def _filter_scope(
         self,
