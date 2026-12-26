@@ -63,7 +63,8 @@ async def fetch_new_pr_comments(
 
     - ``since_commit``: reviews submitted against that commit SHA, their
       inline comments, and standalone thread replies (no review id)
-      posted at or after the earliest of those reviews.
+      anchored to that commit and posted at or after the earliest of
+      those reviews.
     - ``since_ts``: reviews submitted and comments created strictly after
       the timestamp (ISO8601 string or datetime).
     """
@@ -83,6 +84,7 @@ async def fetch_new_pr_comments(
             if c.pull_request_review_id in review_ids
             or (
                 c.pull_request_review_id is None
+                and c.commit_id == since_commit
                 and window_start is not None
                 and (_ts(c.created_at) or window_start) >= window_start
             )
@@ -166,25 +168,24 @@ async def wait_for_pr_review_event(
     Reviews already on ``head_sha`` when the wait starts count as stale
     unless the caller passes ``ignore_review_ids`` explicitly (then only
     those ids are skipped). Polls with ``asyncio.sleep(poll_interval)``
-    between reads and never sleeps past the deadline.
+    between reads. ``timeout`` bounds the whole wait, API calls included.
     """
     if poll_interval <= 0:
         raise ValueError("poll_interval must be > 0")
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(timeout, 0.0)
-    seen = ignore_review_ids
-    while True:
-        on_head = [
-            r for r in await client.list_pr_reviews(repo, pr_number)
-            if r.commit_id == head_sha
-        ]
-        if seen is None:
-            seen = {r.id for r in on_head}
-        else:
-            fresh = [r for r in on_head if r.id not in seen]
-            if fresh:
-                return fresh[-1]
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            return None
-        await asyncio.sleep(min(poll_interval, remaining))
+    try:
+        async with asyncio.timeout(max(timeout, 0.0)):
+            seen = ignore_review_ids
+            while True:
+                on_head = [
+                    r for r in await client.list_pr_reviews(repo, pr_number)
+                    if r.commit_id == head_sha
+                ]
+                if seen is None:
+                    seen = {r.id for r in on_head}
+                else:
+                    fresh = [r for r in on_head if r.id not in seen]
+                    if fresh:
+                        return fresh[-1]
+                await asyncio.sleep(poll_interval)
+    except TimeoutError:
+        return None
