@@ -840,9 +840,10 @@ class GithubClient:
     async def get_branch_protection(self, repo: str, branch: str) -> Optional[dict]:
         """Return the raw branch-protection JSON, or ``None`` when unprotected.
 
-        GitHub answers 404 both for "branch not protected" and for a
-        token that cannot see protection settings; callers reporting the
-        ``None`` case should mention both readings.
+        ``None`` only for GitHub's explicit ``"Branch not protected"``
+        404. Any other 404 (repo/branch hidden, token lacking the
+        Administration permission) raises :class:`GithubNotFoundError`,
+        since it does not prove the branch is unprotected.
         """
         owner, name = self._split_repo(repo)
         try:
@@ -853,7 +854,8 @@ class GithubClient:
             raise
         except Exception as e:
             err = classify_github_error(e, f"get_branch_protection({repo}, {branch})")
-            if isinstance(err, GithubNotFoundError):
+            body = str(getattr(getattr(e, "response", None), "text", "") or "")
+            if isinstance(err, GithubNotFoundError) and "branch not protected" in body.lower():
                 return None
             raise err from e
         return self._json_object(resp, f"get_branch_protection({repo}, {branch})")

@@ -16,7 +16,7 @@ from khonliang.knowledge.store import KnowledgeStore
 from khonliang_bus.testing import AgentTestHarness
 
 from developer.agent import DeveloperAgent
-from developer.github_client import GithubClient, GithubClientError
+from developer.github_client import GithubClient, GithubClientError, GithubNotFoundError
 from developer.project_store import ProjectStore
 from developer.repo_init import RepoInitError, audit_repo
 
@@ -268,12 +268,24 @@ async def test_unreadable_settings_surface_as_unknown(tmp_path, projects):
         projects=projects,
     )
 
-    assert report["unknown"] == ["default_branch", "merge_settings", "webhook"]
+    # The same-named registered path is not readable here, so the
+    # registration cannot be verified either.
+    assert report["unknown"] == [
+        "default_branch", "merge_settings", "webhook", "project_registration",
+    ]
     assert report["missing"] == []
     assert report["clean"] is False
-    # Matched by basename even though the registered path differs.
-    assert _status(report, "project_registration") == "ok"
     assert report["url"] == REMOTE
+
+
+@pytest.mark.asyncio
+async def test_verified_entry_wins_over_unverifiable_same_name(tmp_path, projects):
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
+    projects.create("khonliang", ["/elsewhere/khonliang-foo", str(clone)])
+    report = await audit_repo(remote_url=REMOTE, local_dir=str(clone),
+                              github=FakeGithub(protection=COMPLIANT_PROTECTION),
+                              webhook_audit=_webhook({"kind": "ok"}), projects=projects)
+    assert _status(report, "project_registration") == "ok"
 
 
 @pytest.mark.asyncio
@@ -319,10 +331,14 @@ async def test_disabled_defaults_are_skipped_without_lookups(tmp_path, projects)
 
 
 @pytest.mark.asyncio
-async def test_protection_404_without_admin_is_unknown(tmp_path, projects):
+async def test_ambiguous_protection_404_is_unknown(tmp_path, projects):
     clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
-    gh = FakeGithub(repo={**COMPLIANT_REPO, "permissions": {"admin": False, "push": True}},
-                    protection=None)
+
+    class HiddenProtection(FakeGithub):
+        async def get_branch_protection(self, repo, branch):
+            raise GithubNotFoundError("get_branch_protection: not found (404)")
+
+    gh = HiddenProtection()
     report = await audit_repo(remote_url=REMOTE, local_dir=str(clone), github=gh,
                               webhook_audit=_webhook({"kind": "ok"}), projects=projects)
     assert _status(report, "branch_protection") == "unknown"
@@ -362,14 +378,75 @@ async def test_files_are_read_from_head_not_the_live_tree(tmp_path, projects):
     assert _status(report, "gitignore") == "ok"
 
 
+def _setup_unborn(clone):
+    pass
+
+
+def _setup_assume_unchanged(clone):
+    _git("update-index", "--assume-unchanged", "README.md", cwd=clone)
+    (clone / "README.md").write_text("changed but hidden\n")
+
+
+def _setup_skip_worktree(clone):
+    _git("update-index", "--skip-worktree", "README.md", cwd=clone)
+    (clone / "README.md").write_text("changed but hidden\n")
+
+
+def _setup_partial_clone(clone):
+    _git("config", "extensions.partialClone", "origin", cwd=clone)
+
+
+def _setup_filter(clone):
+    (clone / ".gitattributes").write_text("*.md filter=evil\n")
+    _git("add", ".gitattributes", cwd=clone)
+    _git("commit", "-q", "-m", "attrs", cwd=clone)
+    _git("config", "filter.evil.clean", f"touch {clone}/ran-filter; cat", cwd=clone)
+
+
+def _setup_insteadof(clone):
+    _git("config", "url.https://github.com/someone/.insteadOf", "https://github.com/tolldog/", cwd=clone)
+
+
 @pytest.mark.asyncio
-async def test_unborn_head_clone_is_audited_as_empty(tmp_path, projects):
-    clone = _make_clone(tmp_path / "khonliang-foo", {}, commit=False)
+@pytest.mark.parametrize(("setup", "match"), [
+    (_setup_unborn, "no HEAD commit"),
+    (_setup_assume_unchanged, "assume-unchanged or skip-worktree"),
+    (_setup_skip_worktree, "assume-unchanged or skip-worktree"),
+    (_setup_partial_clone, "partial clone"),
+    (_setup_filter, "content filter 'evil'"),
+    (_setup_insteadof, "not tolldog/khonliang-foo"),
+])
+async def test_refuses_clones_it_cannot_verify_safely(tmp_path, projects, setup, match):
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES,
+                        commit=setup is not _setup_unborn)
+    setup(clone)
+    gh = FakeGithub()
+    with pytest.raises(RepoInitError, match=match):
+        await audit_repo(remote_url=REMOTE, local_dir=str(clone), github=gh,
+                         webhook_audit=_webhook({"kind": "ok"}), projects=projects)
+    assert gh.calls == []
+    assert not (clone / "ran-filter").exists()
+
+
+@pytest.mark.asyncio
+async def test_blob_read_failure_is_unknown_for_that_check_only(tmp_path, projects, monkeypatch):
+    import developer.repo_init as repo_init
+
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
+    real_read = repo_init._HeadTree.read
+
+    def flaky_read(self, rel):
+        if rel == "README.md":
+            raise RepoInitError("git cat-file failed")
+        return real_read(self, rel)
+
+    monkeypatch.setattr(repo_init._HeadTree, "read", flaky_read)
     report = await audit_repo(remote_url=REMOTE, local_dir=str(clone),
                               github=FakeGithub(protection=COMPLIANT_PROTECTION),
                               webhook_audit=_webhook({"kind": "ok"}), projects=projects)
-    for name in ("readme", "gitignore", "codeowners_copilot"):
-        assert _status(report, name) == "missing"
+    assert report["unknown"] == ["readme"]
+    assert _status(report, "gitignore") == "ok"
+    assert _status(report, "codeowners_copilot") == "ok"
 
 
 @pytest.mark.asyncio
@@ -392,9 +469,9 @@ class _Resp:
 
 
 class _HttpError(Exception):
-    def __init__(self, status):
+    def __init__(self, status, text=""):
         super().__init__(f"HTTP {status}")
-        self.response = type("R", (), {"status_code": status, "headers": {}})()
+        self.response = type("R", (), {"status_code": status, "headers": {}, "text": text})()
 
 
 def _install_repos(client, *, get=None, protection=None, protection_error=None):
@@ -411,10 +488,18 @@ def _install_repos(client, *, get=None, protection=None, protection_error=None):
 
 
 @pytest.mark.asyncio
-async def test_github_get_branch_protection_404_is_none():
+async def test_github_get_branch_protection_explicit_unprotected_is_none():
     c = GithubClient(token="t")
-    _install_repos(c, protection_error=_HttpError(404))
+    _install_repos(c, protection_error=_HttpError(404, '{"message": "Branch not protected"}'))
     assert await c.get_branch_protection("o/n", "main") is None
+
+
+@pytest.mark.asyncio
+async def test_github_get_branch_protection_plain_404_raises():
+    c = GithubClient(token="t")
+    _install_repos(c, protection_error=_HttpError(404, '{"message": "Not Found"}'))
+    with pytest.raises(GithubNotFoundError):
+        await c.get_branch_protection("o/n", "main")
 
 
 @pytest.mark.asyncio
