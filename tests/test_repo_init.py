@@ -218,6 +218,20 @@ async def test_preflight_recurses_into_initialized_submodules(tmp_path, projects
 
 
 @pytest.mark.asyncio
+async def test_untracked_file_hidden_by_submodule_config_is_refused(tmp_path, projects):
+    sub_src = _make_clone(tmp_path / "sub-src", {"a.txt": "a\n"})
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "sub", cwd=clone)
+    _git("commit", "-q", "-m", "sub", cwd=clone)
+    _git("config", "status.showUntrackedFiles", "no", cwd=clone / "sub")
+    (clone / "sub" / "new.txt").write_text("x\n")
+
+    with pytest.raises(RepoInitError, match="differs from HEAD in .*sub"):
+        await audit_repo(remote_url=REMOTE, local_dir=str(clone), github=FakeGithub(),
+                         webhook_audit=_webhook({"kind": "ok"}), projects=projects)
+
+
+@pytest.mark.asyncio
 async def test_file_checks_use_the_validated_commit(tmp_path, projects):
     clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
     validated = _git("rev-parse", "HEAD", cwd=clone).strip()

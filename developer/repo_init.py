@@ -90,7 +90,7 @@ def parse_github_repo(url: str) -> str:
 # from refreshing/writing the index; fsmonitor is disabled so no
 # clone-configured hook process runs, and ``GIT_NO_LAZY_FETCH`` stops
 # object reads from fetching. Partial clones and content filters are
-# refused up front (see :func:`_refuse_unsafe_clone`).
+# refused up front (see :func:`_verify_clean_tree`).
 _GIT_PREFIX = ("git", "--no-optional-locks", "-c", "core.fsmonitor=false")
 
 
@@ -119,23 +119,30 @@ def _git_out(root: Path, *args: str, stdin: Optional[str] = None) -> str:
     return proc.stdout
 
 
-def _refuse_unsafe_clone(root: Path) -> None:
-    """Refuse clones whose cleanliness check could run helpers or fetch.
+def _verify_clean_tree(root: Path) -> None:
+    """Refuse unless ``root`` (and every initialized submodule) matches HEAD.
+
+    Before any ``git status`` runs, refuses trees whose check could run
+    helpers, fetch, or be fooled:
 
     - partial clones: object reads may lazily fetch from the promisor;
     - assume-unchanged / skip-worktree entries: ``git status`` trusts
       those bits, so changed tracked files would pass unnoticed;
     - tracked paths with a configured clean/process filter: ``git status``
       would execute that helper.
+
+    Submodules are verified bottom-up with the same explicit status
+    flags first: the status git spawns inside a submodule from the
+    parent does not inherit ``--untracked-files=all`` /
+    ``--ignore-submodules=none``, so the submodule's own config could
+    otherwise hide changes.
     """
     if _git(root, "config", "--get", "extensions.partialClone").returncode == 0:
         raise RepoInitError(f"{root} is a partial clone; refusing (object reads could fetch)")
-    # ``status --ignore-submodules=none`` recurses into initialized
-    # submodules, so they need the same preflight.
     for entry in _git_out(root, "ls-files", "-s", "-z").split("\x00"):
         meta, _, rel = entry.partition("\t")
         if meta.startswith("160000 ") and (root / rel / ".git").exists():
-            _refuse_unsafe_clone(root / rel)
+            _verify_clean_tree(root / rel)
     tags = [e[:1] for e in _git_out(root, "ls-files", "-v", "-z").split("\x00") if e]
     if any(t == "S" or t.islower() for t in tags):
         raise RepoInitError(
@@ -143,16 +150,31 @@ def _refuse_unsafe_clone(root: Path) -> None:
             "cannot verify the tree matches HEAD"
         )
     files = _git_out(root, "ls-files", "-z")
-    if not files:
-        return
-    fields = _git_out(root, "check-attr", "-z", "--stdin", "filter", stdin=files).split("\x00")
-    drivers = {v for v in fields[2::3] if v and v not in ("unspecified", "unset", "set")}
+    drivers: set[str] = set()
+    if files:
+        fields = _git_out(root, "check-attr", "-z", "--stdin", "filter", stdin=files).split("\x00")
+        drivers = {v for v in fields[2::3] if v and v not in ("unspecified", "unset", "set")}
     for driver in sorted(drivers):
         pattern = rf"^filter\.{re.escape(driver)}\.(clean|process)$"
         if _git(root, "config", "--get-regexp", pattern).returncode == 0:
             raise RepoInitError(
                 f"{root} uses content filter {driver!r}; refusing to run its helper"
             )
+    # Explicit flags override clone config (status.showUntrackedFiles=no,
+    # submodule ignore settings) that would otherwise hide changes.
+    raw = _git_out(
+        root, "status", "--porcelain=v1", "-z",
+        "--untracked-files=all", "--ignore-submodules=none",
+    )
+    entries = [e for e in raw.split("\x00") if e]
+    if entries:
+        # Rename records carry a bare old-path entry; keep it as-is.
+        changed = sorted({e[3:] if len(e) > 3 and e[2] == " " else e for e in entries})
+        preview = ", ".join(changed[:10]) + (" …" if len(changed) > 10 else "")
+        raise RepoInitError(
+            f"local tree differs from HEAD in {root} ({len(changed)} path(s): {preview}); "
+            "commit or stash before reconciling"
+        )
 
 
 class _HeadTree:
@@ -304,22 +326,7 @@ def _validate_local_clone(local_dir: str, repo: str) -> tuple[Path, str]:
             f"local_dir {local_dir!r} has no HEAD commit; cannot audit against HEAD"
         )
     commit = head.stdout.strip()
-    _refuse_unsafe_clone(root)
-    # Explicit flags override clone config (status.showUntrackedFiles=no,
-    # submodule ignore settings) that would otherwise hide changes.
-    raw = _git_out(
-        root, "status", "--porcelain=v1", "-z",
-        "--untracked-files=all", "--ignore-submodules=none",
-    )
-    entries = [e for e in raw.split("\x00") if e]
-    if entries:
-        # Rename records carry a bare old-path entry; keep it as-is.
-        changed = sorted({e[3:] if len(e) > 3 and e[2] == " " else e for e in entries})
-        preview = ", ".join(changed[:10]) + (" …" if len(changed) > 10 else "")
-        raise RepoInitError(
-            f"local tree differs from HEAD ({len(changed)} path(s): {preview}); "
-            "commit or stash before reconciling"
-        )
+    _verify_clean_tree(root)
     if _git_out(root, "rev-parse", "--verify", "HEAD^{commit}").strip() != commit:
         raise RepoInitError(f"HEAD moved during validation of {local_dir!r}; re-run the audit")
     return root, commit
