@@ -835,8 +835,7 @@ class GithubClient:
             raise
         except Exception as e:
             raise classify_github_error(e, f"get_repo({repo})") from e
-        data = resp.json()
-        return data if isinstance(data, dict) else {}
+        return self._json_object(resp, f"get_repo({repo})")
 
     async def get_branch_protection(self, repo: str, branch: str) -> Optional[dict]:
         """Return the raw branch-protection JSON, or ``None`` when unprotected.
@@ -857,8 +856,17 @@ class GithubClient:
             if isinstance(err, GithubNotFoundError):
                 return None
             raise err from e
-        data = resp.json()
-        return data if isinstance(data, dict) else {}
+        return self._json_object(resp, f"get_branch_protection({repo}, {branch})")
+
+    @staticmethod
+    def _json_object(resp: Any, context: str) -> dict:
+        try:
+            data = resp.json()
+        except Exception as e:
+            raise GithubClientError(f"{context}: invalid JSON response: {e}") from e
+        if not isinstance(data, dict):
+            raise GithubClientError(f"{context}: expected a JSON object")
+        return data
 
     # -- helpers --
 

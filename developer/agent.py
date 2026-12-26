@@ -1742,17 +1742,24 @@ class DeveloperAgent(BaseAgent):
         """POST the bus's read-only webhook audit route for ``repo``.
 
         FastAPI errors arrive as ``{"detail": ...}`` with a non-2xx code;
-        the JSON body is returned as-is so :func:`audit_repo` can surface
-        the detail as an ``unknown`` check.
+        any non-2xx is normalized to ``{"error": ...}`` so
+        :func:`audit_repo` reports the check as ``unknown`` rather than
+        trusting the body.
         """
         response = await self._http.post(
             f"{self.bus_url.rstrip('/')}/v1/webhooks/manage/audit",
             json={"repo": repo},
         )
         try:
-            return response.json()
+            body = response.json()
         except ValueError:
-            return {"error": f"HTTP {response.status_code}: non-JSON response"}
+            body = None
+        if not 200 <= response.status_code < 300:
+            detail = body.get("detail") if isinstance(body, dict) else None
+            return {"error": f"HTTP {response.status_code}: {detail or 'bus error'}"}
+        if not isinstance(body, dict):
+            return {"error": f"HTTP {response.status_code}: non-JSON-object response"}
+        return body
 
     # ------------------------------------------------------------------
     # Pre-push review orchestration (fr_developer_6ecd0c01)

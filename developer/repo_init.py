@@ -19,12 +19,13 @@ Collaborators are injected so tests run fully mocked:
 
 from __future__ import annotations
 
+import os
+import re
+import subprocess
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Optional
 
-from developer.git_client import GitClient, GitClientError
 from developer.github_client import GithubClientError
-from developer.pr_review_loop import PrReviewLoopError, parse_owner_repo_from_origin
 from developer.project_store import Project, ProjectStore
 
 STATUS_OK = "ok"
@@ -56,6 +57,81 @@ OPERATOR_NEXT_STEPS = (
 
 class RepoInitError(ValueError):
     """Audit refused: bad arguments or a local clone it must not inspect."""
+
+
+_OWNER = r"(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))"
+_NAME = r"(?P<name>[A-Za-z0-9._-]+?)"
+# Whole-string matches only: a GitHub-looking suffix inside some other
+# URL must not pass as a github.com remote.
+_GITHUB_REMOTE_RES = (
+    re.compile(rf"https://(?:[^@/\s]+@)?github\.com/{_OWNER}/{_NAME}(?:\.git)?/?"),
+    re.compile(rf"git@github\.com:{_OWNER}/{_NAME}(?:\.git)?"),
+    re.compile(rf"ssh://(?:[^@/\s]+@)?github\.com(?::\d+)?/{_OWNER}/{_NAME}(?:\.git)?/?"),
+)
+_USERINFO_RE = re.compile(r"(?P<scheme>[a-z][a-z0-9+.-]*://)[^@/\s]+@", re.IGNORECASE)
+
+
+def redact_url(url: str) -> str:
+    """Strip userinfo (tokens, passwords) from a URL before echoing it."""
+    return _USERINFO_RE.sub(r"\g<scheme>***@", url)
+
+
+def parse_github_repo(url: str) -> str:
+    """Return ``owner/name`` for a github.com HTTPS/SSH remote URL."""
+    url = (url or "").strip()
+    for pattern in _GITHUB_REMOTE_RES:
+        m = pattern.fullmatch(url)
+        if m and m.group("name") not in (".", ".."):
+            return f"{m.group('owner')}/{m.group('name')}"
+    raise RepoInitError(f"{redact_url(url)!r} is not a github.com repository URL")
+
+
+# ``--no-optional-locks`` + ``GIT_OPTIONAL_LOCKS=0`` keep ``git status``
+# from refreshing/writing the index; fsmonitor is disabled so no
+# clone-configured hook process runs during the audit.
+_GIT_PREFIX = ("git", "--no-optional-locks", "-c", "core.fsmonitor=false")
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        return subprocess.run(
+            [*_GIT_PREFIX, *args], cwd=root, env=env,
+            capture_output=True, text=True, errors="replace", timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RepoInitError(f"git {args[0]} failed in {root}: {e}") from e
+
+
+def _git_out(root: Path, *args: str) -> str:
+    proc = _git(root, *args)
+    if proc.returncode != 0:
+        raise RepoInitError(
+            f"git {args[0]} failed in {root}: {redact_url(proc.stderr.strip())}"
+        )
+    return proc.stdout
+
+
+class _HeadTree:
+    """Reads regular files from the clone's HEAD commit (never the live tree)."""
+
+    def __init__(self, root: Path, has_head: bool) -> None:
+        self.root = root
+        self.has_head = has_head
+
+    def read(self, rel: str) -> Optional[str]:
+        if not self.has_head:
+            return None
+        listing = _git_out(self.root, "ls-tree", "-z", "HEAD", "--", rel)
+        entry = listing.split("\x00", 1)[0]
+        if not entry:
+            return None
+        meta, _, _path = entry.partition("\t")
+        mode, kind, sha = (meta.split() + ["", "", ""])[:3]
+        # Symlinks (120000), submodules (160000) and trees don't count.
+        if kind != "blob" or mode not in ("100644", "100755"):
+            return None
+        return _git_out(self.root, "cat-file", "blob", sha)
 
 
 def _check(name: str, status: str, detail: str, fix: str = "") -> dict[str, str]:
@@ -92,24 +168,57 @@ def _codeowners_names_copilot(text: str) -> bool:
     return False
 
 
-def _project_has_repo(project: Project, repo_name: str, local_dir: Path) -> bool:
-    name = repo_name.lower()
+def _registered_origin(path: Path) -> Optional[str]:
+    """``owner/name`` of a registered checkout's origin; ``None`` if unverifiable here.
+
+    Returns ``""`` for a readable checkout whose origin is not a
+    github.com URL, so it never matches.
+    """
+    try:
+        if not (path / ".git").exists():
+            return None
+        proc = _git(path, "config", "--get", "remote.origin.url")
+    except (OSError, RepoInitError):
+        return None
+    if proc.returncode != 0:
+        return ""
+    try:
+        return parse_github_repo(proc.stdout)
+    except RepoInitError:
+        return ""
+
+
+def _project_match(project: Project, repo: str, local_dir: Path) -> str:
+    """Return how ``repo`` matched a project entry, or ``""`` for no match.
+
+    A same-named entry only counts when its checkout's origin is the
+    same repo, or when that checkout is not readable from this host
+    (fleet paths live under another user).
+    """
+    name = repo.split("/", 1)[1].lower()
     for ref in project.repos:
-        if ref.install_name and ref.install_name.lower() == name:
-            return True
         path = Path(ref.path).expanduser()
-        if path.name.lower() == name:
-            return True
         try:
             if path.resolve() == local_dir:
-                return True
+                return f"checkout path {ref.path}"
         except OSError:
+            pass
+        if (ref.install_name or "").lower() != name and path.name.lower() != name:
             continue
-    return False
+        origin = _registered_origin(path)
+        if origin is None:
+            return f"repo name ({ref.path}; origin not verifiable here)"
+        if origin.lower() == repo.lower():
+            return f"origin of {ref.path}"
+    return ""
 
 
-def _validate_local_clone(local_dir: str, repo: str) -> Path:
-    """Resolve ``local_dir`` and refuse anything but a clean clone of ``repo``."""
+def _validate_local_clone(local_dir: str, repo: str) -> tuple[Path, bool]:
+    """Refuse anything but a clean clone of ``repo`` rooted at ``local_dir``.
+
+    Returns the resolved root and whether HEAD is a commit (an empty
+    clone of an empty remote has an unborn HEAD and is still auditable).
+    """
     if not local_dir:
         raise RepoInitError("local_dir is required in reconcile mode")
     path = Path(local_dir)
@@ -117,37 +226,49 @@ def _validate_local_clone(local_dir: str, repo: str) -> Path:
         raise RepoInitError(f"local_dir must be an absolute path, got {local_dir!r}")
     if not path.is_dir():
         raise RepoInitError(f"local_dir {local_dir!r} does not exist")
-    git = GitClient(path)
-    try:
-        origin = git.origin_url()
-        status = git.status()
-    except GitClientError as e:
-        raise RepoInitError(f"local_dir {local_dir!r} is not a usable git clone: {e}") from e
-    if not origin:
+    root = path.resolve()
+    top = _git(root, "rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        raise RepoInitError(f"local_dir {local_dir!r} is not a git working tree")
+    if Path(top.stdout.strip()).resolve() != root:
+        raise RepoInitError(
+            f"local_dir {local_dir!r} is not the worktree root ({top.stdout.strip()})"
+        )
+    origin = _git(root, "config", "--get", "remote.origin.url")
+    if origin.returncode != 0 or not origin.stdout.strip():
         raise RepoInitError(f"local_dir {local_dir!r} has no origin remote")
-    try:
-        origin_repo = parse_owner_repo_from_origin(origin)
-    except PrReviewLoopError as e:
-        raise RepoInitError(str(e)) from e
+    origin_repo = parse_github_repo(origin.stdout)
     if origin_repo.lower() != repo.lower():
         raise RepoInitError(
             f"local_dir origin is {origin_repo}, not {repo}; refusing to audit a different repo"
         )
-    if status.is_dirty:
-        changed = sorted({*status.staged, *status.modified, *status.deleted, *status.untracked})
+    # Explicit flags override clone config (status.showUntrackedFiles=no,
+    # submodule ignore settings) that would otherwise hide changes.
+    raw = _git_out(
+        root, "status", "--porcelain=v1", "-z",
+        "--untracked-files=all", "--ignore-submodules=none",
+    )
+    entries = [e for e in raw.split("\x00") if e]
+    if entries:
+        # Rename records carry a bare old-path entry; keep it as-is.
+        changed = sorted({e[3:] if len(e) > 3 and e[2] == " " else e for e in entries})
         preview = ", ".join(changed[:10]) + (" …" if len(changed) > 10 else "")
         raise RepoInitError(
             f"local tree differs from HEAD ({len(changed)} path(s): {preview}); "
             "commit or stash before reconciling"
         )
-    return path.resolve()
+    has_head = _git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}").returncode == 0
+    return root, has_head
 
 
 async def _check_remote_settings(github: Any, repo: str, default_branch: str) -> tuple[list[dict], dict]:
     try:
         data = await github.get_repo(repo)
     except GithubClientError as e:
-        err = f"repo lookup failed: {e}"
+        data, err = None, f"repo lookup failed: {e}"
+    else:
+        err = "unexpected repo response"
+    if not isinstance(data, dict) or not data:
         return [
             _check("default_branch", STATUS_UNKNOWN, err),
             _check("merge_settings", STATUS_UNKNOWN, err),
@@ -183,21 +304,28 @@ async def _check_remote_settings(github: Any, repo: str, default_branch: str) ->
     return checks, data
 
 
-async def _check_branch_protection(github: Any, repo: str, branch: str) -> dict:
+async def _check_branch_protection(github: Any, repo: str, branch: str, can_admin: bool) -> dict:
     fix = f"protect {branch}: require a PR before merging, disallow force-push"
     try:
         prot = await github.get_branch_protection(repo, branch)
     except GithubClientError as e:
         return _check("branch_protection", STATUS_UNKNOWN, f"protection lookup failed: {e}")
     if prot is None:
+        # GitHub's 404 means "unprotected" only for a token with admin on
+        # the repo; otherwise it may just be hiding the setting.
+        if can_admin:
+            return _check("branch_protection", STATUS_MISSING, f"{branch} is not protected", fix)
         return _check(
-            "branch_protection", STATUS_MISSING,
-            f"{branch} is not protected (or the token cannot read protection)", fix,
+            "branch_protection", STATUS_UNKNOWN,
+            f"404 on {branch} protection; token lacks confirmed admin access",
         )
+    if not isinstance(prot, dict):
+        return _check("branch_protection", STATUS_UNKNOWN, "unexpected protection response")
     problems = []
     if not prot.get("required_pull_request_reviews"):
         problems.append("PR before merge not required")
-    if (prot.get("allow_force_pushes") or {}).get("enabled", False):
+    force = prot.get("allow_force_pushes")
+    if not isinstance(force, dict) or force.get("enabled", False):
         problems.append("force-push allowed")
     if problems:
         return _check("branch_protection", STATUS_DRIFT, "; ".join(problems), fix)
@@ -216,17 +344,17 @@ async def _check_webhook(webhook_audit: Callable[[str], Awaitable[dict]], repo: 
     if problem:
         return _check("webhook", STATUS_UNKNOWN, f"bus webhook audit: {problem}")
     kind = str(resp.get("kind") or "")
-    orphans = resp.get("orphans") or []
+    orphans = _as_list(resp.get("orphans"))
     suffix = f"; {len(orphans)} orphan hook(s)" if orphans else ""
     if kind == "ok":
         return _check("webhook", STATUS_OK, f"hook_id={resp.get('hook_id')}{suffix}")
     if kind == "missing":
         return _check("webhook", STATUS_MISSING, f"no canonical bus hook{suffix}", fix)
     if kind == "drift":
-        fields = ",".join(resp.get("drift_fields") or [])
+        fields = ",".join(str(f) for f in _as_list(resp.get("drift_fields")))
         return _check("webhook", STATUS_DRIFT, f"drift: {fields}{suffix}", fix)
     if kind == "duplicate":
-        ids = ",".join(str(i) for i in resp.get("duplicate_ids") or [])
+        ids = ",".join(str(i) for i in _as_list(resp.get("duplicate_ids")))
         return _check(
             "webhook", STATUS_DRIFT, f"duplicate hooks: {ids}{suffix}",
             "collapse duplicate bus hooks manually",
@@ -234,51 +362,59 @@ async def _check_webhook(webhook_audit: Callable[[str], Awaitable[dict]], repo: 
     return _check("webhook", STATUS_UNKNOWN, f"unrecognized audit kind {kind!r}")
 
 
-def _check_project(projects: ProjectStore, slug: str, repo_name: str, local_dir: Path) -> dict:
-    fix = f"register {repo_name} under project {slug!r}"
+def _as_list(value: Any) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _check_project(projects: ProjectStore, slug: str, repo: str, local_dir: Path) -> dict:
+    fix = f"register {repo} under project {slug!r}"
     try:
         project = projects.get(slug)
     except ValueError as e:
         raise RepoInitError(f"invalid project_slug: {e}") from e
+    except Exception as e:  # noqa: BLE001 — store I/O fault; report as unreadable
+        return _check("project_registration", STATUS_UNKNOWN, f"project store read failed: {e}")
     if project is None:
         return _check("project_registration", STATUS_MISSING, f"project {slug!r} not registered", fix)
-    if _project_has_repo(project, repo_name, local_dir):
-        return _check("project_registration", STATUS_OK, f"listed in project {slug!r}")
+    how = _project_match(project, repo, local_dir)
+    if how:
+        return _check("project_registration", STATUS_OK, f"listed in project {slug!r} by {how}")
     return _check("project_registration", STATUS_MISSING, f"not listed in project {slug!r}", fix)
 
 
-def _check_codeowners(root: Path) -> dict:
+def _check_codeowners(tree: _HeadTree) -> dict:
     fix = f"add `* {COPILOT_OWNER}` to .github/CODEOWNERS"
     for rel in CODEOWNERS_PATHS:
-        path = root / rel
-        if path.is_file():
-            if _codeowners_names_copilot(path.read_text(errors="replace")):
-                return _check("codeowners_copilot", STATUS_OK, f"{rel} names {COPILOT_OWNER}")
-            return _check(
-                "codeowners_copilot", STATUS_DRIFT, f"{rel} does not name {COPILOT_OWNER}", fix,
-            )
-    return _check("codeowners_copilot", STATUS_MISSING, "no CODEOWNERS file", fix)
+        text = tree.read(rel)
+        if text is None:
+            continue
+        if _codeowners_names_copilot(text):
+            return _check("codeowners_copilot", STATUS_OK, f"{rel} names {COPILOT_OWNER}")
+        return _check(
+            "codeowners_copilot", STATUS_DRIFT, f"{rel} does not name {COPILOT_OWNER}", fix,
+        )
+    return _check("codeowners_copilot", STATUS_MISSING, "no CODEOWNERS file at HEAD", fix)
 
 
-def _check_initial_files(root: Path, template: str) -> list[dict]:
+def _check_initial_files(tree: _HeadTree, template: str) -> list[dict]:
     checks = []
-    if (root / "README.md").is_file():
+    if tree.read("README.md") is not None:
         checks.append(_check("readme", STATUS_OK, "README.md present"))
     else:
-        checks.append(_check("readme", STATUS_MISSING, "README.md absent", "add a README.md"))
+        checks.append(_check("readme", STATUS_MISSING, "README.md absent at HEAD", "add a README.md"))
 
     required = TEMPLATE_GITIGNORE[template]
     if not required:
         checks.append(_check("gitignore", STATUS_SKIPPED, f"template {template!r} requires no entries"))
         return checks
-    gitignore = root / ".gitignore"
-    if not gitignore.is_file():
+    text = tree.read(".gitignore")
+    if text is None:
         checks.append(_check(
-            "gitignore", STATUS_MISSING, ".gitignore absent",
+            "gitignore", STATUS_MISSING, ".gitignore absent at HEAD",
             f"add .gitignore with {', '.join(required)}",
         ))
         return checks
-    entries = _gitignore_entries(gitignore.read_text(errors="replace"))
+    entries = _gitignore_entries(text)
     lacking = [p for p in required if not _gitignore_has(entries, p)]
     if lacking:
         checks.append(_check(
@@ -317,16 +453,15 @@ async def audit_repo(
     default_branch = (default_branch or "").strip()
     if not default_branch:
         raise RepoInitError("default_branch must be non-empty")
-    try:
-        repo = parse_owner_repo_from_origin(remote_url)
-    except PrReviewLoopError as e:
-        raise RepoInitError(f"remote_url: {e}") from e
-    root = _validate_local_clone(local_dir, repo)
-    repo_name = repo.split("/", 1)[1]
+    repo = parse_github_repo(remote_url)
+    root, has_head = _validate_local_clone(local_dir, repo)
+    tree = _HeadTree(root, has_head)
 
     checks, repo_data = await _check_remote_settings(github, repo, default_branch)
     if enforce_pr_workflow:
-        checks.append(await _check_branch_protection(github, repo, default_branch))
+        perms = repo_data.get("permissions")
+        can_admin = isinstance(perms, dict) and perms.get("admin") is True
+        checks.append(await _check_branch_protection(github, repo, default_branch, can_admin))
     else:
         checks.append(_check("branch_protection", STATUS_SKIPPED, "enforce_pr_workflow=false"))
     if install_webhook:
@@ -334,14 +469,14 @@ async def audit_repo(
     else:
         checks.append(_check("webhook", STATUS_SKIPPED, "install_webhook=false"))
     if register_project:
-        checks.append(_check_project(projects, project_slug, repo_name, root))
+        checks.append(_check_project(projects, project_slug, repo, root))
     else:
         checks.append(_check("project_registration", STATUS_SKIPPED, "register_project=false"))
     if enable_copilot_review:
-        checks.append(_check_codeowners(root))
+        checks.append(_check_codeowners(tree))
     else:
         checks.append(_check("codeowners_copilot", STATUS_SKIPPED, "enable_copilot_review=false"))
-    checks.extend(_check_initial_files(root, template))
+    checks.extend(_check_initial_files(tree, template))
 
     missing = [c["name"] for c in checks if c["status"] in (STATUS_MISSING, STATUS_DRIFT)]
     unknown = [c["name"] for c in checks if c["status"] == STATUS_UNKNOWN]

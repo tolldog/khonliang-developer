@@ -30,8 +30,9 @@ def _git(*args: str, cwd: Path) -> str:
     ).stdout
 
 
-def _make_clone(root: Path, files: dict[str, str], origin: str = REMOTE + ".git") -> Path:
-    root.mkdir()
+def _make_clone(root: Path, files: dict[str, str], origin: str = REMOTE + ".git",
+                commit: bool = True) -> Path:
+    root.mkdir(parents=True)
     _git("init", "-q", "-b", "main", cwd=root)
     _git("config", "user.email", "t@example.com", cwd=root)
     _git("config", "user.name", "t", cwd=root)
@@ -40,8 +41,9 @@ def _make_clone(root: Path, files: dict[str, str], origin: str = REMOTE + ".git"
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-    _git("add", "-A", cwd=root)
-    _git("commit", "-q", "--allow-empty", "-m", "init", cwd=root)
+    if commit:
+        _git("add", "-A", cwd=root)
+        _git("commit", "-q", "--allow-empty", "-m", "init", cwd=root)
     return root
 
 
@@ -58,6 +60,7 @@ COMPLIANT_REPO = {
     "allow_squash_merge": True,
     "allow_merge_commit": False,
     "allow_rebase_merge": False,
+    "permissions": {"admin": True, "push": True, "pull": True},
 }
 
 COMPLIANT_PROTECTION = {
@@ -162,16 +165,19 @@ async def test_bare_repo_lists_every_missing_default_and_is_repeatable(tmp_path,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("dirty", ["modified", "untracked", "staged"])
+@pytest.mark.parametrize("dirty", ["modified", "untracked", "staged", "untracked_hidden_by_config"])
 async def test_refuses_when_local_tree_differs_from_head(tmp_path, projects, dirty):
     clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
     if dirty == "modified":
         (clone / "README.md").write_text("changed\n")
     elif dirty == "untracked":
         (clone / "new.txt").write_text("x\n")
-    else:
+    elif dirty == "staged":
         (clone / "staged.txt").write_text("x\n")
         _git("add", "staged.txt", cwd=clone)
+    else:
+        _git("config", "status.showUntrackedFiles", "no", cwd=clone)
+        (clone / "new.txt").write_text("x\n")
     gh = FakeGithub(protection=COMPLIANT_PROTECTION)
     webhook = _webhook({"kind": "ok"})
 
@@ -182,10 +188,48 @@ async def test_refuses_when_local_tree_differs_from_head(tmp_path, projects, dir
 
 
 @pytest.mark.asyncio
+async def test_refuses_when_submodule_change_is_hidden_by_config(tmp_path, projects):
+    sub_src = _make_clone(tmp_path / "sub-src", {"a.txt": "a\n"})
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "sub", cwd=clone)
+    _git("commit", "-q", "-m", "sub", cwd=clone)
+    (clone / "sub" / "a.txt").write_text("changed\n")
+    _git("config", "diff.ignoreSubmodules", "all", cwd=clone)
+    _git("config", "submodule.sub.ignore", "all", cwd=clone)
+    assert _git("status", "--porcelain", cwd=clone) == ""  # hidden from plain status
+
+    with pytest.raises(RepoInitError, match="differs from HEAD"):
+        await audit_repo(remote_url=REMOTE, local_dir=str(clone), github=FakeGithub(),
+                         webhook_audit=_webhook({"kind": "ok"}), projects=projects)
+
+
+@pytest.mark.asyncio
+async def test_refuses_nested_directory_of_clone(tmp_path, projects):
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
+    with pytest.raises(RepoInitError, match="worktree root"):
+        await audit_repo(remote_url=REMOTE, local_dir=str(clone / ".github"), github=FakeGithub(),
+                         webhook_audit=_webhook({"kind": "ok"}), projects=projects)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote", [
+    "https://evil.example/https://github.com/tolldog/khonliang-foo",
+    "https://user:s3cret@gitlab.com/tolldog/khonliang-foo.git",
+])
+async def test_rejects_non_github_remote_without_echoing_credentials(tmp_path, projects, remote):
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
+    with pytest.raises(RepoInitError, match="not a github.com") as exc:
+        await audit_repo(remote_url=remote, local_dir=str(clone), github=FakeGithub(),
+                         webhook_audit=_webhook({"kind": "ok"}), projects=projects)
+    assert "s3cret" not in str(exc.value)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("origin", "local", "match"),
     [
         ("https://github.com/tolldog/khonliang-bar.git", None, "not tolldog/khonliang-foo"),
+        ("https://evil.example/https://github.com/tolldog/khonliang-foo.git", None, "not a github.com"),
         (REMOTE + ".git", "relative/path", "absolute"),
         (REMOTE + ".git", "/nonexistent/khonliang-foo", "does not exist"),
     ],
@@ -272,6 +316,60 @@ async def test_disabled_defaults_are_skipped_without_lookups(tmp_path, projects)
         assert _status(report, name) == "skipped"
     assert webhook.calls == []
     assert gh.calls == [("get_repo", "tolldog/khonliang-foo")]
+
+
+@pytest.mark.asyncio
+async def test_protection_404_without_admin_is_unknown(tmp_path, projects):
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
+    gh = FakeGithub(repo={**COMPLIANT_REPO, "permissions": {"admin": False, "push": True}},
+                    protection=None)
+    report = await audit_repo(remote_url=REMOTE, local_dir=str(clone), github=gh,
+                              webhook_audit=_webhook({"kind": "ok"}), projects=projects)
+    assert _status(report, "branch_protection") == "unknown"
+    assert "branch_protection" not in report["missing"]
+
+
+@pytest.mark.asyncio
+async def test_same_named_repo_with_other_origin_is_not_registered(tmp_path, projects):
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
+    other = _make_clone(tmp_path / "fork" / "khonliang-foo", {},
+                        origin="https://github.com/someone/khonliang-foo.git")
+    projects.create("khonliang", [str(other)])
+    report = await audit_repo(remote_url=REMOTE, local_dir=str(clone),
+                              github=FakeGithub(protection=COMPLIANT_PROTECTION),
+                              webhook_audit=_webhook({"kind": "ok"}), projects=projects)
+    assert _status(report, "project_registration") == "missing"
+
+
+@pytest.mark.asyncio
+async def test_files_are_read_from_head_not_the_live_tree(tmp_path, projects):
+    # README.md is ignored + untracked (status stays clean), and CODEOWNERS
+    # at HEAD is a symlink: neither counts as a committed default.
+    clone = _make_clone(tmp_path / "khonliang-foo", {
+        ".gitignore": PY_GITIGNORE + "README.md\n", "owners.txt": "* @copilot\n",
+    }, commit=False)
+    (clone / ".github").mkdir()
+    (clone / ".github" / "CODEOWNERS").symlink_to("../owners.txt")
+    _git("add", "-A", cwd=clone)
+    _git("commit", "-q", "-m", "init", cwd=clone)
+    (clone / "README.md").write_text("# ignored\n")
+
+    report = await audit_repo(remote_url=REMOTE, local_dir=str(clone),
+                              github=FakeGithub(protection=COMPLIANT_PROTECTION),
+                              webhook_audit=_webhook({"kind": "ok"}), projects=projects)
+    assert _status(report, "readme") == "missing"
+    assert _status(report, "codeowners_copilot") == "missing"
+    assert _status(report, "gitignore") == "ok"
+
+
+@pytest.mark.asyncio
+async def test_unborn_head_clone_is_audited_as_empty(tmp_path, projects):
+    clone = _make_clone(tmp_path / "khonliang-foo", {}, commit=False)
+    report = await audit_repo(remote_url=REMOTE, local_dir=str(clone),
+                              github=FakeGithub(protection=COMPLIANT_PROTECTION),
+                              webhook_audit=_webhook({"kind": "ok"}), projects=projects)
+    for name in ("readme", "gitignore", "codeowners_copilot"):
+        assert _status(report, name) == "missing"
 
 
 @pytest.mark.asyncio
@@ -364,6 +462,22 @@ async def test_repo_init_audit_skill_uses_bus_webhook_audit(harness, tmp_path, m
                        {"repo": "tolldog/khonliang-foo"})]
     assert result["missing"] == ["webhook"]
     assert _status(result, "project_registration") == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_bus_webhook_non_2xx_is_unknown_even_with_ok_body(harness, tmp_path, monkeypatch):
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
+    harness.agent._github_client = lambda: FakeGithub(protection=COMPLIANT_PROTECTION)
+
+    async def post(url, **kwargs):
+        return httpx.Response(503, request=httpx.Request("POST", url), json={"kind": "ok"})
+
+    monkeypatch.setattr(harness.agent._http, "post", post)
+    result = await harness.call("repo_init_audit", {
+        "remote_url": REMOTE, "local_dir": str(clone), "register_project": False,
+    })
+    assert _status(result, "webhook") == "unknown"
+    assert result["unknown"] == ["webhook"]
 
 
 @pytest.mark.asyncio
