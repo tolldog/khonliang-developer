@@ -443,6 +443,10 @@ def _setup_partial_clone(clone):
     _git("config", "extensions.partialClone", "origin", cwd=clone)
 
 
+def _setup_promisor_remote(clone):
+    _git("config", "remote.origin.promisor", "true", cwd=clone)
+
+
 def _setup_filter(clone):
     (clone / ".gitattributes").write_text("*.md filter=evil\n")
     _git("add", ".gitattributes", cwd=clone)
@@ -460,6 +464,7 @@ def _setup_insteadof(clone):
     (_setup_assume_unchanged, "assume-unchanged or skip-worktree"),
     (_setup_skip_worktree, "assume-unchanged or skip-worktree"),
     (_setup_partial_clone, "partial clone"),
+    (_setup_promisor_remote, "partial clone"),
     (_setup_filter, "content filter 'evil'"),
     (_setup_insteadof, "not tolldog/khonliang-foo"),
 ])

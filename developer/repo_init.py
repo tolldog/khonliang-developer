@@ -137,7 +137,14 @@ def _verify_clean_tree(root: Path) -> None:
     ``--ignore-submodules=none``, so the submodule's own config could
     otherwise hide changes.
     """
-    if _git(root, "config", "--get", "extensions.partialClone").returncode == 0:
+    # Legacy ``extensions.partialClone`` plus per-remote promisor config
+    # (git < 2.45 has no GIT_NO_LAZY_FETCH, so detection is the guard).
+    if (
+        _git(root, "config", "--get", "extensions.partialClone").returncode == 0
+        or _git(
+            root, "config", "--get-regexp", r"^remote\..*\.(promisor|partialclonefilter)$",
+        ).returncode == 0
+    ):
         raise RepoInitError(f"{root} is a partial clone; refusing (object reads could fetch)")
     for entry in _git_out(root, "ls-files", "-s", "-z").split("\x00"):
         meta, _, rel = entry.partition("\t")
