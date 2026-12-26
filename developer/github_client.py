@@ -818,6 +818,48 @@ class GithubClient:
         login = getattr(resp.parsed_data, "login", None)
         return str(login) if login else ""
 
+    # -- repository settings (read-only; fr_khonliang-developer_e1666c62) --
+
+    async def get_repo(self, repo: str) -> dict:
+        """Return the raw repository JSON for ``owner/name``.
+
+        Raw dict rather than githubkit's parsed model: the merge-policy
+        fields (``allow_squash_merge`` etc.) are only present when the
+        token has push/admin access, and absent keys must stay
+        distinguishable from ``False`` for the repo_init audit.
+        """
+        owner, name = self._split_repo(repo)
+        try:
+            resp = await self._client().rest.repos.async_get(owner=owner, repo=name)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            raise classify_github_error(e, f"get_repo({repo})") from e
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+
+    async def get_branch_protection(self, repo: str, branch: str) -> Optional[dict]:
+        """Return the raw branch-protection JSON, or ``None`` when unprotected.
+
+        GitHub answers 404 both for "branch not protected" and for a
+        token that cannot see protection settings; callers reporting the
+        ``None`` case should mention both readings.
+        """
+        owner, name = self._split_repo(repo)
+        try:
+            resp = await self._client().rest.repos.async_get_branch_protection(
+                owner=owner, repo=name, branch=branch,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            err = classify_github_error(e, f"get_branch_protection({repo}, {branch})")
+            if isinstance(err, GithubNotFoundError):
+                return None
+            raise err from e
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+
     # -- helpers --
 
     @staticmethod
