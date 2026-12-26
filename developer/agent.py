@@ -150,11 +150,12 @@ def workflow_guides() -> list[dict[str, Any]]:
                 {"do": "Commit the reviewed staged diff with an "
                        "Agent-Reviewed-by trailer; push",
                  "skills": ["git_commit", "git_push"]},
-                {"do": "Open the PR",
-                 "skills": ["maybe_update_pr"]},
+                {"do": "Confirm a clean worktree (maybe_update_pr commits "
+                       "ANY leftover changes, bypassing review), then open "
+                       "the PR; it requests Copilot review on create",
+                 "skills": ["git_status", "maybe_update_pr"]},
                 {"do": "Wait for Copilot review (event-driven)",
-                 "skills": ["request_copilot_review", "watch_pr_fleet",
-                            "pr_fleet_status"],
+                 "skills": ["watch_pr_fleet", "pr_fleet_status"],
                  "notes": "See feedback_pr_review_events_via_bus"},
                 {"do": "Read review -> fix immediately -> stage + re-review "
                        "-> commit + push -> re-request",
