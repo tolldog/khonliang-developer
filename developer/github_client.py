@@ -285,6 +285,7 @@ class GithubClient:
                     owner=owner, repo=name, pull_number=pr_number,
                     per_page=100, page=page,
                 )
+                batch = resp.parsed_data  # lazy validation; keep inside classify scope
             except asyncio.CancelledError:
                 # CancelledError subclasses Exception (since 3.8); never
                 # convert cooperative cancellation into GithubClientError.
@@ -292,7 +293,6 @@ class GithubClient:
             except Exception as e:
                 raise classify_github_error(e, f"list_pr_reviews({repo}#{pr_number})") from e
 
-            batch = resp.parsed_data
             for r in batch:
                 if r.submitted_at is None:
                     continue  # still drafting, skip
