@@ -277,43 +277,40 @@ class GithubClient:
         PRs don't drop the newest reviews past the first page.
         """
         owner, name = self._split_repo(repo)
-        raw: list[Any] = []
+        result: list[GithubReview] = []
         page = 1
-        try:
-            while True:
+        while True:
+            try:
                 resp = await self._client().rest.pulls.async_list_reviews(
                     owner=owner, repo=name, pull_number=pr_number,
                     per_page=100, page=page,
                 )
-                batch = list(resp.parsed_data)
-                raw.extend(batch)
-                if len(batch) < 100:
-                    break
-                page += 1
-        except asyncio.CancelledError:
-            # CancelledError subclasses Exception (since 3.8); never
-            # convert cooperative cancellation into GithubClientError.
-            raise
-        except Exception as e:
-            raise classify_github_error(e, f"list_pr_reviews({repo}#{pr_number})") from e
+            except asyncio.CancelledError:
+                # CancelledError subclasses Exception (since 3.8); never
+                # convert cooperative cancellation into GithubClientError.
+                raise
+            except Exception as e:
+                raise classify_github_error(e, f"list_pr_reviews({repo}#{pr_number})") from e
 
-        result: list[GithubReview] = []
-        for r in raw:
-            if r.submitted_at is None:
-                continue  # still drafting, skip
-            result.append(
-                GithubReview(
-                    id=r.id,
-                    pr_number=pr_number,
-                    repo=repo,
-                    reviewer=r.user.login if r.user else "unknown",
-                    state=r.state,
-                    body=r.body or "",
-                    submitted_at=_as_iso(r.submitted_at),
-                    commit_id=getattr(r, "commit_id", None) or "",
+            batch = resp.parsed_data
+            for r in batch:
+                if r.submitted_at is None:
+                    continue  # still drafting, skip
+                result.append(
+                    GithubReview(
+                        id=r.id,
+                        pr_number=pr_number,
+                        repo=repo,
+                        reviewer=r.user.login if r.user else "unknown",
+                        state=r.state,
+                        body=r.body or "",
+                        submitted_at=_as_iso(r.submitted_at),
+                        commit_id=getattr(r, "commit_id", None) or "",
+                    )
                 )
-            )
-        return result
+            if len(batch) < 100:
+                return result
+            page += 1
 
     async def list_pr_review_comments(
         self, repo: str, pr_number: int,

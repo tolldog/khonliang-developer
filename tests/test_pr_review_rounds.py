@@ -19,9 +19,10 @@ from developer.pr_review_rounds import (
 REPO = "o/r"
 
 
-def _review(rid, sha, at, state="COMMENTED", body=""):
+def _review(rid, sha, at, state="COMMENTED", body="",
+            reviewer="copilot-pull-request-reviewer[bot]"):
     return GithubReview(
-        id=rid, pr_number=1, repo=REPO, reviewer="copilot-pull-request-reviewer[bot]",
+        id=rid, pr_number=1, repo=REPO, reviewer=reviewer,
         state=state, body=body, submitted_at=at, commit_id=sha,
     )
 
@@ -120,6 +121,44 @@ def test_saturation_open_findings():
     res = asyncio.run(detect_saturation(c, REPO, 1))
     assert res.status == SATURATION_OPEN_FINDINGS
     assert [f.id for f in res.findings] == [20]
+
+
+def test_saturation_other_reviewer_clean_does_not_mask_changes_requested():
+    c = FakeClient([
+        _review(3, "h2", "2026-05-30T12:00:00Z", state="CHANGES_REQUESTED", reviewer="a"),
+        _review(4, "h2", "2026-05-30T12:30:00Z", state="APPROVED", reviewer="b"),
+    ])
+    res = asyncio.run(detect_saturation(c, REPO, 1))
+    assert res.status == SATURATION_OPEN_FINDINGS
+    assert [r.id for r in res.reviews] == [3, 4]
+
+
+def test_saturation_other_reviewer_clean_keeps_inline_findings():
+    c = FakeClient(
+        [
+            _review(3, "h2", "2026-05-30T12:00:00Z", reviewer="a"),
+            _review(4, "h2", "2026-05-30T12:30:00Z", reviewer="b"),
+        ],
+        [_comment(30, 3, "2026-05-30T12:00:00Z", sha="h2")],
+    )
+    res = asyncio.run(detect_saturation(c, REPO, 1))
+    assert res.status == SATURATION_OPEN_FINDINGS
+    assert [f.id for f in res.findings] == [30]
+
+
+def test_saturation_same_reviewer_approval_supersedes_changes_requested():
+    c = FakeClient([
+        _review(3, "h2", "2026-05-30T12:00:00Z", state="CHANGES_REQUESTED", reviewer="a"),
+        _review(4, "h2", "2026-05-30T12:30:00Z", state="APPROVED", reviewer="a"),
+    ])
+    res = asyncio.run(detect_saturation(c, REPO, 1))
+    assert res.status == SATURATION_CLEAN
+    assert res.review.id == 4 and [r.id for r in res.reviews] == [4]
+
+
+def test_saturation_commented_body_only_is_clean():
+    c = FakeClient([_review(3, "h2", "2026-05-30T12:00:00Z", body="please fix X")])
+    assert asyncio.run(detect_saturation(c, REPO, 1)).status == SATURATION_CLEAN
 
 
 def test_saturation_changes_requested_without_inline_is_open():

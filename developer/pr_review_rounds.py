@@ -108,8 +108,10 @@ async def fetch_new_pr_comments(
 class SaturationResult:
     status: str                      # clean | no_review | open_findings
     head_sha: str
-    review: Optional[GithubReview] = None
+    review: Optional[GithubReview] = None   # most recent review on head
     findings: list[GithubReviewComment] = field(default_factory=list)
+    # Each reviewer's latest review on head, oldest first.
+    reviews: list[GithubReview] = field(default_factory=list)
 
 
 async def detect_saturation(
@@ -119,16 +121,25 @@ async def detect_saturation(
     *,
     head_sha: Optional[str] = None,
 ) -> SaturationResult:
-    """Classify the most recent review pass on the current head.
+    """Classify the review state of the current head, per reviewer.
+
+    Only each reviewer's latest review on ``head_sha`` counts, so one
+    reviewer's clean pass cannot mask another's open findings, while a
+    reviewer's own later APPROVED/clean pass supersedes their earlier one.
 
     - ``no_review``: no submitted review targets ``head_sha`` yet (older
       reviews on previous commits do not count).
-    - ``open_findings``: the latest review on head is CHANGES_REQUESTED or
-      left inline comments.
-    - ``clean``: the latest review on head left zero inline comments and
-      did not request changes (e.g. Copilot's "generated no new comments").
+    - ``open_findings``: some reviewer's latest review on head is
+      CHANGES_REQUESTED or left inline comments.
+    - ``clean``: every reviewer's latest review on head left zero inline
+      comments and did not request changes (e.g. Copilot's "generated no
+      new comments").
 
-    ``head_sha`` defaults to the PR's current head from ``get_pr``.
+    Findings written only in a COMMENTED review body (no inline comments)
+    are classified ``clean``; review bodies are not parsed.
+
+    ``findings`` holds inline comments from every reviewer's latest review
+    on head. ``head_sha`` defaults to the PR's current head from ``get_pr``.
     """
     if head_sha is None:
         head_sha = (await client.get_pr(repo, pr_number))["head_sha"]
@@ -137,19 +148,26 @@ async def detect_saturation(
     )
     if not round_.reviews:
         return SaturationResult(status=SATURATION_NO_REVIEW, head_sha=head_sha)
-    latest = max(
+    ordered = sorted(
         round_.reviews,
         key=lambda r: (_ts(r.submitted_at) or datetime.min.replace(tzinfo=timezone.utc), r.id),
     )
+    per_reviewer: dict[str, GithubReview] = {}
+    for r in ordered:
+        per_reviewer.pop(r.reviewer, None)  # re-insert keeps oldest-first order
+        per_reviewer[r.reviewer] = r
+    latest_reviews = list(per_reviewer.values())
+    latest_ids = {r.id for r in latest_reviews}
     findings = [
-        c for c in round_.comments if c.pull_request_review_id == latest.id
+        c for c in round_.comments if c.pull_request_review_id in latest_ids
     ]
-    if findings or latest.state == "CHANGES_REQUESTED":
+    if findings or any(r.state == "CHANGES_REQUESTED" for r in latest_reviews):
         status = SATURATION_OPEN_FINDINGS
     else:
         status = SATURATION_CLEAN
     return SaturationResult(
-        status=status, head_sha=head_sha, review=latest, findings=findings,
+        status=status, head_sha=head_sha, review=ordered[-1],
+        findings=findings, reviews=latest_reviews,
     )
 
 
