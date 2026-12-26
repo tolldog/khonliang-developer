@@ -154,8 +154,11 @@ def workflow_guides() -> list[dict[str, Any]]:
                        "ANY leftover changes, bypassing review), then open "
                        "the PR; it requests Copilot review on create",
                  "skills": ["git_status", "maybe_update_pr"]},
-                {"do": "Wait for Copilot review (event-driven)",
-                 "skills": ["watch_pr_fleet", "pr_fleet_status"],
+                {"do": "Wait for Copilot review (event-driven); if an "
+                       "existing PR was reused with no review pending, "
+                       "request one first",
+                 "skills": ["request_copilot_review", "watch_pr_fleet",
+                            "pr_fleet_status"],
                  "notes": "See feedback_pr_review_events_via_bus"},
                 {"do": "Read review -> fix immediately -> stage + re-review "
                        "-> commit + push -> re-request",
