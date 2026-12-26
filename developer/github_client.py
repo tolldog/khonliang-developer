@@ -273,13 +273,23 @@ class GithubClient:
         """Return all submitted reviews on a PR as normalized records.
 
         ``repo`` is ``"owner/name"``. Excludes pending (draft) reviews by
-        default — those have no ``submitted_at``.
+        default — those have no ``submitted_at``. Paginates so long-lived
+        PRs don't drop the newest reviews past the first page.
         """
         owner, name = self._split_repo(repo)
+        raw: list[Any] = []
+        page = 1
         try:
-            resp = await self._client().rest.pulls.async_list_reviews(
-                owner=owner, repo=name, pull_number=pr_number,
-            )
+            while True:
+                resp = await self._client().rest.pulls.async_list_reviews(
+                    owner=owner, repo=name, pull_number=pr_number,
+                    per_page=100, page=page,
+                )
+                batch = list(resp.parsed_data)
+                raw.extend(batch)
+                if len(batch) < 100:
+                    break
+                page += 1
         except asyncio.CancelledError:
             # CancelledError subclasses Exception (since 3.8); never
             # convert cooperative cancellation into GithubClientError.
@@ -288,7 +298,7 @@ class GithubClient:
             raise classify_github_error(e, f"list_pr_reviews({repo}#{pr_number})") from e
 
         result: list[GithubReview] = []
-        for r in resp.parsed_data:
+        for r in raw:
             if r.submitted_at is None:
                 continue  # still drafting, skip
             result.append(

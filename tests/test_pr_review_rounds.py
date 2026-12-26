@@ -62,9 +62,28 @@ HISTORY_REVIEWS = [
 HISTORY_COMMENTS = [
     _comment(10, 1, "2026-05-30T10:00:00Z"),
     _comment(20, 2, "2026-05-30T11:00:00Z"),
-    _comment(21, None, "2026-05-30T11:05:00Z"),   # reply after round 2
-    _comment(11, None, "2026-05-30T10:30:00Z"),   # reply in round 1 window
+    _comment(21, None, "2026-05-30T11:05:00Z", sha="h2"),  # reply in round 2
+    _comment(11, None, "2026-05-30T10:30:00Z", sha="h1"),  # reply in round 1
 ]
+
+
+def test_fetch_by_commit_excludes_later_replies_on_other_commits():
+    comments = HISTORY_COMMENTS + [_comment(31, None, "2026-05-30T13:00:00Z", sha="h3")]
+    c = FakeClient(HISTORY_REVIEWS, comments)
+    r = asyncio.run(fetch_new_pr_comments(c, REPO, 1, since_commit="h2"))
+    assert sorted(x.id for x in r.comments) == [20, 21]
+
+
+def test_wait_timeout_bounds_slow_api_call():
+    class Slow(FakeClient):
+        async def list_pr_reviews(self, repo, pr):
+            await asyncio.sleep(5)
+            return []
+
+    got = asyncio.run(asyncio.wait_for(
+        wait_for_pr_review_event(Slow([]), REPO, 1, "h2", 0.05), timeout=1,
+    ))
+    assert got is None
 
 
 def test_fetch_by_commit_is_round_scoped():
