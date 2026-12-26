@@ -50,9 +50,11 @@ async def test_welcome_includes_workflow_guides(harness):
     bug_triage guides at brief/full, omits them at compact, and every
     referenced skill exists in developer's registry."""
     brief = await harness.call("welcome", {})
-    guides = {g["name"]: g for g in brief["workflow_guides"]}
-    assert {"feature_cycle", "bug_triage"} <= set(guides)
-    for guide in guides.values():
+    guide_list = brief["workflow_guides"]
+    names = [g["name"] for g in guide_list]
+    assert len(names) == len(set(names))
+    assert {"feature_cycle", "bug_triage"} <= set(names)
+    for guide in guide_list:
         assert guide["summary"]
         assert guide["steps"]
         assert all(s["do"] and s["skills"] for s in guide["steps"])
@@ -69,7 +71,7 @@ async def test_welcome_includes_workflow_guides(harness):
     registry = harness.all_skill_names
     referenced = {
         name
-        for guide in guides.values()
+        for guide in guide_list
         for name in [
             *guide.get("related_skills", []),
             *(n for step in guide["steps"] for n in step["skills"]),
