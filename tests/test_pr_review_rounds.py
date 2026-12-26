@@ -1,0 +1,150 @@
+"""Tests for developer.pr_review_rounds (fr_khonliang-developer_c153a481)."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from developer.github_client import GithubReview, GithubReviewComment
+from developer.pr_review_rounds import (
+    SATURATION_CLEAN,
+    SATURATION_NO_REVIEW,
+    SATURATION_OPEN_FINDINGS,
+    detect_saturation,
+    fetch_new_pr_comments,
+    wait_for_pr_review_event,
+)
+
+REPO = "o/r"
+
+
+def _review(rid, sha, at, state="COMMENTED", body=""):
+    return GithubReview(
+        id=rid, pr_number=1, repo=REPO, reviewer="copilot-pull-request-reviewer[bot]",
+        state=state, body=body, submitted_at=at, commit_id=sha,
+    )
+
+
+def _comment(cid, review_id, at, sha="x"):
+    return GithubReviewComment(
+        id=cid, pr_number=1, repo=REPO, reviewer="bot", path="a.py", line=1,
+        body="fix", created_at=at, pull_request_review_id=review_id, commit_id=sha,
+    )
+
+
+class FakeClient:
+    def __init__(self, reviews, comments=(), head="h2", review_batches=None):
+        self.reviews = list(reviews)
+        self.comments = list(comments)
+        self.head = head
+        self.review_batches = review_batches
+        self.review_calls = 0
+
+    async def list_pr_reviews(self, repo, pr):
+        self.review_calls += 1
+        if self.review_batches:
+            idx = min(self.review_calls - 1, len(self.review_batches) - 1)
+            return list(self.review_batches[idx])
+        return list(self.reviews)
+
+    async def list_pr_review_comments(self, repo, pr):
+        return list(self.comments)
+
+    async def get_pr(self, repo, pr):
+        return {"head_sha": self.head}
+
+
+HISTORY_REVIEWS = [
+    _review(1, "h1", "2026-05-30T10:00:00Z"),
+    _review(2, "h2", "2026-05-30T11:00:00Z"),
+]
+HISTORY_COMMENTS = [
+    _comment(10, 1, "2026-05-30T10:00:00Z"),
+    _comment(20, 2, "2026-05-30T11:00:00Z"),
+    _comment(21, None, "2026-05-30T11:05:00Z"),   # reply after round 2
+    _comment(11, None, "2026-05-30T10:30:00Z"),   # reply in round 1 window
+]
+
+
+def test_fetch_by_commit_is_round_scoped():
+    c = FakeClient(HISTORY_REVIEWS, HISTORY_COMMENTS)
+    r = asyncio.run(fetch_new_pr_comments(c, REPO, 1, since_commit="h2"))
+    assert [x.id for x in r.reviews] == [2]
+    assert sorted(x.id for x in r.comments) == [20, 21]
+
+
+def test_fetch_by_timestamp_excludes_older():
+    c = FakeClient(HISTORY_REVIEWS, HISTORY_COMMENTS)
+    r = asyncio.run(fetch_new_pr_comments(
+        c, REPO, 1, since_ts="2026-05-30T10:30:00+00:00",
+    ))
+    assert [x.id for x in r.reviews] == [2]
+    assert sorted(x.id for x in r.comments) == [20, 21]
+
+
+@pytest.mark.parametrize("kw", [{}, {"since_commit": "h", "since_ts": "2026-01-01T00:00:00Z"}])
+def test_fetch_requires_exactly_one_scope(kw):
+    with pytest.raises(ValueError):
+        asyncio.run(fetch_new_pr_comments(FakeClient([]), REPO, 1, **kw))
+
+
+def test_saturation_no_review_on_head_despite_older_reviews():
+    c = FakeClient([_review(1, "h1", "2026-05-30T10:00:00Z")], head="h2")
+    res = asyncio.run(detect_saturation(c, REPO, 1))
+    assert res.status == SATURATION_NO_REVIEW
+    assert res.head_sha == "h2"
+
+
+def test_saturation_open_findings():
+    c = FakeClient(HISTORY_REVIEWS, HISTORY_COMMENTS, head="h2")
+    res = asyncio.run(detect_saturation(c, REPO, 1))
+    assert res.status == SATURATION_OPEN_FINDINGS
+    assert [f.id for f in res.findings] == [20]
+
+
+def test_saturation_changes_requested_without_inline_is_open():
+    c = FakeClient([_review(3, "h2", "2026-05-30T12:00:00Z", state="CHANGES_REQUESTED")])
+    assert asyncio.run(detect_saturation(c, REPO, 1)).status == SATURATION_OPEN_FINDINGS
+
+
+def test_saturation_clean_when_latest_pass_on_head_has_no_comments():
+    reviews = HISTORY_REVIEWS + [
+        _review(3, "h2", "2026-05-30T12:00:00Z",
+                body="Copilot reviewed 2 files and generated no new comments."),
+    ]
+    c = FakeClient(reviews, HISTORY_COMMENTS, head="h2")
+    res = asyncio.run(detect_saturation(c, REPO, 1))
+    assert res.status == SATURATION_CLEAN
+    assert res.review.id == 3
+
+
+def test_wait_returns_new_review_and_ignores_preexisting(monkeypatch):
+    sleeps = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr("developer.pr_review_rounds.asyncio.sleep", fake_sleep)
+    old = _review(1, "h2", "2026-05-30T10:00:00Z")
+    new = _review(2, "h2", "2026-05-30T11:00:00Z")
+    c = FakeClient([], review_batches=[[old], [old], [old, new]])
+    got = asyncio.run(wait_for_pr_review_event(c, REPO, 1, "h2", 100, poll_interval=5))
+    assert got.id == 2
+    assert sleeps == [5, 5]
+
+
+def test_wait_ignores_reviews_on_other_commits_and_times_out():
+    c = FakeClient([], review_batches=[[], [_review(9, "other", "2026-05-30T10:00:00Z")]])
+    got = asyncio.run(wait_for_pr_review_event(c, REPO, 1, "h2", 0.05, poll_interval=0.01))
+    assert got is None
+    # Sleeps between polls: bounded call count, not a spin loop.
+    assert c.review_calls <= 10
+
+
+def test_wait_with_explicit_ignore_set_returns_on_first_poll():
+    c = FakeClient([_review(4, "h2", "2026-05-30T10:00:00Z")])
+    got = asyncio.run(wait_for_pr_review_event(
+        c, REPO, 1, "h2", 10, ignore_review_ids=set(),
+    ))
+    assert got.id == 4 and c.review_calls == 1
