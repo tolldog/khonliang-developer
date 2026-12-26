@@ -118,6 +118,78 @@ def _unwrap(envelope: Any) -> Any:
     return envelope
 
 
+def workflow_guides() -> list[dict[str, Any]]:
+    """Canonical multi-step workflows surfaced by ``welcome``
+    (fr_khonliang-developer_fa644d9c).
+
+    Every ``skills`` / ``related_skills`` entry must name a skill in
+    developer's own registry (enforced by a unit test). ``notes`` cite
+    feedback memory entries by name only, so the welcome stays terse;
+    callers look up the named entry for depth. Built fresh per call so
+    a caller mutating the payload cannot leak into later responses.
+    """
+    return [
+        {
+            "name": "feature_cycle",
+            "summary": (
+                "FR -> milestone -> branch -> implement -> pre-push review "
+                "-> PR -> Copilot review loop -> merge"
+            ),
+            "steps": [
+                {"do": "Pick or file an FR",
+                 "skills": ["promote_fr", "next_fr_local", "work_units"]},
+                {"do": "Bundle into milestone + draft spec",
+                 "skills": ["propose_milestone_from_work_unit",
+                            "draft_spec_from_milestone"]},
+                {"do": "Branch + implement",
+                 "skills": ["git_create_branch", "git_checkout", "run_tests"]},
+                {"do": "Pre-push review (gate on zero concerns)",
+                 "skills": ["review_staged_diff"],
+                 "notes": "See feedback_prepush_review_raw_diff — pass raw "
+                          "diff, never summaries"},
+                {"do": "Commit with Agent-Reviewed-by trailer; push",
+                 "skills": ["git_commit", "git_push", "git_pr_commit_push"]},
+                {"do": "Wait for Copilot review (event-driven)",
+                 "skills": ["request_copilot_review", "watch_pr_fleet",
+                            "pr_fleet_status"],
+                 "notes": "See feedback_pr_review_events_via_bus"},
+                {"do": "Read review -> fix immediately -> re-review -> push "
+                       "-> re-request",
+                 "skills": ["review_staged_diff", "git_pr_commit_push",
+                            "request_copilot_review"],
+                 "notes": "See feedback_review_then_fix_immediately + "
+                          "feedback_pr_iteration_cadence"},
+                {"do": "Iterate until saturation, then admin-merge",
+                 "skills": ["pr_ready"],
+                 "notes": "See feedback_copilot_review_saturation"},
+            ],
+            "related_skills": ["review_milestone_scope", "audit_repo_hygiene",
+                               "prepare_development_handoff"],
+        },
+        {
+            "name": "bug_triage",
+            "summary": "File -> triage -> escalate to FR or close",
+            "steps": [
+                {"do": "File the bug (or promote a dogfood observation)",
+                 "skills": ["file_bug", "triage_dogfood"]},
+                {"do": "Inspect + triage severity/status",
+                 "skills": ["list_bugs", "get_bug", "triage_bug"]},
+                {"do": "Escalate to an FR when it needs feature work",
+                 "skills": ["triage_bug", "link_bug_fr", "promote_fr"],
+                 "notes": "triage_bug escalate_to_fr=true creates + links "
+                          "the FR via promote_fr"},
+                {"do": "Fix on a branch; record the PR",
+                 "skills": ["link_bug_pr"],
+                 "notes": "Follow feature_cycle for the branch/PR steps"},
+                {"do": "Close as fixed or wontfix",
+                 "skills": ["close_bug"]},
+            ],
+            "related_skills": ["dogfood_triage_queue", "log_dogfood",
+                               "update_bug_status"],
+        },
+    ]
+
+
 class DeveloperAgent(BaseAgent):
     agent_type = "developer"
     module_name = "developer.agent"
@@ -175,6 +247,24 @@ class DeveloperAgent(BaseAgent):
         ],
         guide_skill="developer_guide",
     )
+
+    @handler("welcome")
+    async def handle_welcome(self, args: dict) -> dict:
+        """BaseAgent welcome plus developer's ``workflow_guides``
+        (fr_khonliang-developer_fa644d9c).
+
+        Guides ride along at ``brief`` and ``full``; ``compact`` stays
+        identity-only and error responses pass through untouched.
+        Overriding here (not ``_compose_welcome``) means the welcome
+        auto-published at ``start()`` carries the guides too.
+        """
+        out = await super().handle_welcome(args)
+        if "error" in out:
+            return out
+        detail = str(args.get("detail") or "brief").strip().lower()
+        if detail != "compact":
+            out["workflow_guides"] = workflow_guides()
+        return out
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
