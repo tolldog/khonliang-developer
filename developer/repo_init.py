@@ -119,6 +119,21 @@ def _git_out(root: Path, *args: str, stdin: Optional[str] = None) -> str:
     return proc.stdout
 
 
+def _refuse_partial_clone(root: Path) -> None:
+    """Refuse partial clones before any object read could lazily fetch.
+
+    Covers legacy ``extensions.partialClone`` plus per-remote promisor
+    config (git < 2.45 has no GIT_NO_LAZY_FETCH, so detection is the guard).
+    """
+    if (
+        _git(root, "config", "--get", "extensions.partialClone").returncode == 0
+        or _git(
+            root, "config", "--get-regexp", r"^remote\..*\.(promisor|partialclonefilter)$",
+        ).returncode == 0
+    ):
+        raise RepoInitError(f"{root} is a partial clone; refusing (object reads could fetch)")
+
+
 def _verify_clean_tree(root: Path) -> None:
     """Refuse unless ``root`` (and every initialized submodule) matches HEAD.
 
@@ -137,15 +152,7 @@ def _verify_clean_tree(root: Path) -> None:
     ``--ignore-submodules=none``, so the submodule's own config could
     otherwise hide changes.
     """
-    # Legacy ``extensions.partialClone`` plus per-remote promisor config
-    # (git < 2.45 has no GIT_NO_LAZY_FETCH, so detection is the guard).
-    if (
-        _git(root, "config", "--get", "extensions.partialClone").returncode == 0
-        or _git(
-            root, "config", "--get-regexp", r"^remote\..*\.(promisor|partialclonefilter)$",
-        ).returncode == 0
-    ):
-        raise RepoInitError(f"{root} is a partial clone; refusing (object reads could fetch)")
+    _refuse_partial_clone(root)
     for entry in _git_out(root, "ls-files", "-s", "-z").split("\x00"):
         meta, _, rel = entry.partition("\t")
         if meta.startswith("160000 ") and (root / rel / ".git").exists():
@@ -327,6 +334,7 @@ def _validate_local_clone(local_dir: str, repo: str) -> tuple[Path, str]:
         raise RepoInitError(
             f"local_dir origin is {origin_repo}, not {repo}; refusing to audit a different repo"
         )
+    _refuse_partial_clone(root)  # before HEAD^{commit} peels an object
     head = _git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}")
     if head.returncode != 0 or not head.stdout.strip():
         raise RepoInitError(
