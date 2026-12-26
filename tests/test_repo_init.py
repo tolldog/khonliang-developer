@@ -204,6 +204,39 @@ async def test_refuses_when_submodule_change_is_hidden_by_config(tmp_path, proje
 
 
 @pytest.mark.asyncio
+async def test_preflight_recurses_into_initialized_submodules(tmp_path, projects):
+    sub_src = _make_clone(tmp_path / "sub-src", {"a.txt": "a\n"})
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "sub", cwd=clone)
+    _git("commit", "-q", "-m", "sub", cwd=clone)
+    _git("update-index", "--skip-worktree", "a.txt", cwd=clone / "sub")
+    (clone / "sub" / "a.txt").write_text("hidden edit\n")
+
+    with pytest.raises(RepoInitError, match="skip-worktree"):
+        await audit_repo(remote_url=REMOTE, local_dir=str(clone), github=FakeGithub(),
+                         webhook_audit=_webhook({"kind": "ok"}), projects=projects)
+
+
+@pytest.mark.asyncio
+async def test_file_checks_use_the_validated_commit(tmp_path, projects):
+    clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
+    validated = _git("rev-parse", "HEAD", cwd=clone).strip()
+    _git("rm", "-q", "README.md", cwd=clone)
+    _git("commit", "-q", "-m", "drop readme", cwd=clone)
+    _git("checkout", "-q", validated, cwd=clone)
+
+    async def checkout_during_await(repo):
+        _git("checkout", "-q", "main", cwd=clone)  # README.md gone at this HEAD
+        return {"kind": "ok"}
+
+    report = await audit_repo(remote_url=REMOTE, local_dir=str(clone),
+                              github=FakeGithub(protection=COMPLIANT_PROTECTION),
+                              webhook_audit=checkout_during_await, projects=projects)
+    assert report["commit"] == validated
+    assert _status(report, "readme") == "ok"
+
+
+@pytest.mark.asyncio
 async def test_refuses_nested_directory_of_clone(tmp_path, projects):
     clone = _make_clone(tmp_path / "khonliang-foo", COMPLIANT_FILES)
     with pytest.raises(RepoInitError, match="worktree root"):

@@ -129,11 +129,17 @@ def _refuse_unsafe_clone(root: Path) -> None:
       would execute that helper.
     """
     if _git(root, "config", "--get", "extensions.partialClone").returncode == 0:
-        raise RepoInitError("local_dir is a partial clone; refusing (object reads could fetch)")
+        raise RepoInitError(f"{root} is a partial clone; refusing (object reads could fetch)")
+    # ``status --ignore-submodules=none`` recurses into initialized
+    # submodules, so they need the same preflight.
+    for entry in _git_out(root, "ls-files", "-s", "-z").split("\x00"):
+        meta, _, rel = entry.partition("\t")
+        if meta.startswith("160000 ") and (root / rel / ".git").exists():
+            _refuse_unsafe_clone(root / rel)
     tags = [e[:1] for e in _git_out(root, "ls-files", "-v", "-z").split("\x00") if e]
     if any(t == "S" or t.islower() for t in tags):
         raise RepoInitError(
-            "local_dir has assume-unchanged or skip-worktree entries; "
+            f"{root} has assume-unchanged or skip-worktree entries; "
             "cannot verify the tree matches HEAD"
         )
     files = _git_out(root, "ls-files", "-z")
@@ -145,19 +151,24 @@ def _refuse_unsafe_clone(root: Path) -> None:
         pattern = rf"^filter\.{re.escape(driver)}\.(clean|process)$"
         if _git(root, "config", "--get-regexp", pattern).returncode == 0:
             raise RepoInitError(
-                f"local_dir uses content filter {driver!r}; refusing to run its helper"
+                f"{root} uses content filter {driver!r}; refusing to run its helper"
             )
 
 
 class _HeadTree:
-    """Reads regular files from the clone's HEAD commit (never the live tree)."""
+    """Reads regular files from the validated HEAD commit (never the live tree).
 
-    def __init__(self, root: Path) -> None:
+    Pinned to the sha captured during validation so a checkout made
+    while the audit awaits GitHub/bus cannot change what is inspected.
+    """
+
+    def __init__(self, root: Path, commit: str) -> None:
         self.root = root
+        self.commit = commit
 
     def read(self, rel: str) -> Optional[str]:
-        """Blob text at HEAD, ``None`` when absent; raises RepoInitError on git failure."""
-        listing = _git_out(self.root, "ls-tree", "-z", "HEAD", "--", rel)
+        """Blob text at the commit, ``None`` when absent; raises RepoInitError on git failure."""
+        listing = _git_out(self.root, "ls-tree", "-z", self.commit, "--", rel)
         entry = listing.split("\x00", 1)[0]
         if not entry:
             return None
@@ -252,8 +263,11 @@ def _project_match(project: Project, repo: str, local_dir: Path) -> str:
     return ""
 
 
-def _validate_local_clone(local_dir: str, repo: str) -> Path:
-    """Refuse anything but a clean clone of ``repo`` rooted at ``local_dir``."""
+def _validate_local_clone(local_dir: str, repo: str) -> tuple[Path, str]:
+    """Refuse anything but a clean clone of ``repo`` rooted at ``local_dir``.
+
+    Returns the resolved root and the HEAD commit sha that was verified.
+    """
     if not local_dir:
         raise RepoInitError("local_dir is required in reconcile mode")
     path = Path(local_dir)
@@ -264,6 +278,11 @@ def _validate_local_clone(local_dir: str, repo: str) -> Path:
     root = path.resolve()
     top = _git(root, "rev-parse", "--show-toplevel")
     if top.returncode != 0:
+        if "dubious ownership" in top.stderr:
+            raise RepoInitError(
+                f"git refuses {local_dir!r}: owned by another user (dubious ownership); "
+                "run the audit as the clone owner or have the operator add it to safe.directory"
+            )
         raise RepoInitError(f"local_dir {local_dir!r} is not a git working tree")
     if Path(top.stdout.strip()).resolve() != root:
         raise RepoInitError(
@@ -279,10 +298,12 @@ def _validate_local_clone(local_dir: str, repo: str) -> Path:
         raise RepoInitError(
             f"local_dir origin is {origin_repo}, not {repo}; refusing to audit a different repo"
         )
-    if _git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}").returncode != 0:
+    head = _git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+    if head.returncode != 0 or not head.stdout.strip():
         raise RepoInitError(
             f"local_dir {local_dir!r} has no HEAD commit; cannot audit against HEAD"
         )
+    commit = head.stdout.strip()
     _refuse_unsafe_clone(root)
     # Explicit flags override clone config (status.showUntrackedFiles=no,
     # submodule ignore settings) that would otherwise hide changes.
@@ -299,7 +320,9 @@ def _validate_local_clone(local_dir: str, repo: str) -> Path:
             f"local tree differs from HEAD ({len(changed)} path(s): {preview}); "
             "commit or stash before reconciling"
         )
-    return root
+    if _git_out(root, "rev-parse", "--verify", "HEAD^{commit}").strip() != commit:
+        raise RepoInitError(f"HEAD moved during validation of {local_dir!r}; re-run the audit")
+    return root, commit
 
 
 async def _check_remote_settings(github: Any, repo: str, default_branch: str) -> tuple[list[dict], dict]:
@@ -507,8 +530,8 @@ async def audit_repo(
     if not default_branch:
         raise RepoInitError("default_branch must be non-empty")
     repo = parse_github_repo(remote_url)
-    root = _validate_local_clone(local_dir, repo)
-    tree = _HeadTree(root)
+    root, commit = _validate_local_clone(local_dir, repo)
+    tree = _HeadTree(root, commit)
 
     checks, repo_data = await _check_remote_settings(github, repo, default_branch)
     if enforce_pr_workflow:
@@ -542,6 +565,7 @@ async def audit_repo(
         "url": str(repo_data.get("html_url") or f"https://github.com/{repo}"),
         "clone_url": str(repo_data.get("clone_url") or f"https://github.com/{repo}.git"),
         "local_dir": str(root),
+        "commit": commit,
         "clean": not missing and not unknown,
         "checks": checks,
         "missing": missing,
