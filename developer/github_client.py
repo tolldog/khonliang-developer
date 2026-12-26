@@ -83,6 +83,7 @@ class GithubReview:
     state: str                      # APPROVED | CHANGES_REQUESTED | COMMENTED | PENDING
     body: str
     submitted_at: str | None        # ISO8601 string; None if still draft
+    commit_id: str = ""             # head SHA the review was submitted against
 
 
 @dataclass
@@ -104,6 +105,7 @@ class GithubReviewComment:
     body: str
     created_at: str
     pull_request_review_id: int | None = None
+    commit_id: str = ""              # commit the comment is anchored to
 
 
 @dataclass
@@ -298,6 +300,7 @@ class GithubClient:
                     state=r.state,
                     body=r.body or "",
                     submitted_at=_as_iso(r.submitted_at),
+                    commit_id=getattr(r, "commit_id", None) or "",
                 )
             )
         return result
@@ -342,6 +345,7 @@ class GithubClient:
                         body=c.body or "",
                         created_at=_as_iso(c.created_at),
                         pull_request_review_id=getattr(c, "pull_request_review_id", None),
+                        commit_id=getattr(c, "commit_id", None) or "",
                     )
                     for c in resp.parsed_data
                 ]
