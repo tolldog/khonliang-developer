@@ -65,6 +65,8 @@ _WORKSPACE_SKILLS = {
     "remove": ("Remove a host worktree; force is required if dirty", {
         "workspace": _WORKSPACE_ID,
         "force": {"type": "boolean", "default": False},
+        "delete_branch": {"type": "boolean", "default": True,
+                          "description": "Delete the local branch only if it has no upstream and is merged or unchanged from creation"},
     }),
     "read": ("Read up to 512 KiB of UTF-8 text with one-based line numbers", {
         "workspace": _WORKSPACE_ID,
@@ -88,6 +90,7 @@ _WORKSPACE_SKILLS = {
         "workspace": _WORKSPACE_ID,
         "glob": {"type": "string", "default": "**/*"},
     }),
+    "command_list": ("List configured tier 0 commands and their availability", {}),
     "command": ("Run a tier 0 canned command without executing repository code", {
         "workspace": _WORKSPACE_ID,
         "command": {"type": "string", "required": True},
@@ -270,7 +273,7 @@ def workflow_guides() -> list[dict[str, Any]]:
                  "skills": ["maybe_update_pr"]},
             ],
             "related_skills": ["workspace_list", "workspace_list_files",
-                               "workspace_status", "workspace_remove"],
+                               "workspace_status", "workspace_remove", "workspace_command_list"],
         },
         {
             "name": "bug_triage",
@@ -4594,6 +4597,10 @@ class DeveloperAgent(BaseAgent):
     @handler("workspace_list_files")
     async def handle_workspace_list_files(self, args):
         return await self._workspace("list_files", args)
+
+    @handler("workspace_command_list")
+    async def handle_workspace_command_list(self, args):
+        return await self._workspace("command_list", args)
 
     @handler("workspace_command")
     async def handle_workspace_command(self, args):

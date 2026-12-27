@@ -71,6 +71,17 @@ def test_workspace_config_defaults(temp_config_file):
     assert config.workspace_check_timeout_s == 900
 
 
+def test_workspace_catalog_rejects_executable_symlink_outside_trusted_dirs(temp_config_file, tmp_path):
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    executable = trusted / "ruff"
+    executable.symlink_to(tmp_path / "outside" / "ruff")
+    with pytest.raises(ConfigError, match="workspace_commands.*trusted_exec_dirs"):
+        Config.load(temp_config_file({
+            "trusted_exec_dirs": [str(trusted)], "workspace_commands": {"ruff_check": [str(executable)]},
+        }))
+
+
 def test_legacy_workspace_catalog_selects_none_only_without_socket(temp_config_file):
     overrides = {"workspace_checks": {"pytest": ["pytest", "-q"]}}
     assert Config.load(temp_config_file(overrides)).check_backend == "none"
@@ -88,6 +99,7 @@ def test_legacy_workspace_catalog_selects_none_only_without_socket(temp_config_f
     ({"workspace_checks_enabled": 1}, "workspace_checks_enabled"),
     ({"sandbox_socket": "sandbox.sock"}, "sandbox_socket"),
     ({"workspace_commands": {"lint": ["ruff", "check"]}}, "workspace_commands"),
+    ({"trusted_exec_dirs": ["relative/bin"]}, "trusted_exec_dirs"),
     ({"check_backend": "bogus"}, "check_backend"),
     ({"check_backend": "systemd"}, "sandbox_socket"),
     ({"check_backend": "none", "sandbox_socket": "/run/sandbox.sock"}, "sandbox_socket"),

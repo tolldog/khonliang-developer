@@ -133,7 +133,11 @@ summary and a reference.
 4. Pass the absolute workspace path as `cwd` to `git_pr_commit_push`, then
    call `maybe_update_pr` from the clean worktree. Set `set_upstream=true` on
    the first push. Use `workspace_status` and `workspace_remove` to inspect
-   and clean up the worktree.
+   and clean up the worktree. By default `workspace_remove` also deletes its
+   local branch if it has no upstream and either still points at the commit
+   from workspace creation or is fully merged into the registered default
+   branch. Pass `delete_branch=false` to keep it. The result reports whether
+   the branch was deleted or why it was kept.
 
 Git skills, `review_staged_diff`, and session checkpoints require `cwd` inside
 a registered source repo or a verified linked worktree under the host
@@ -152,7 +156,9 @@ remain available.
 | 1 / `none` | Explicit compatibility mode, without a runner socket | Minimal environment and timeout only. Repository code still has the agent account's filesystem and network access. Use only with trusted callers and repositories. |
 | 2 / gateway | Everything not in tiers 0 or 1 | Submit a gateway `shell_exec` plan for approval. Approved commands run as the operator account without the tier 1 sandbox. |
 
-`workspace_command(workspace, command, args=[])` accepts:
+Use `workspace_command_list()` to see configured commands, including commands
+unavailable because their executable was missing when the config loaded.
+The default `workspace_command(workspace, command, args=[])` catalog accepts:
 
 - `git_status`, `ruff_format_check`: no arguments.
 - `git_diff`: no arguments, `["--stat"]`, `["--cached"]`, or one relative path.
@@ -167,8 +173,9 @@ outbound network access in the runner catalog. To use another extra, pass
 `extra_args=["name"]` with a name matching `[a-z0-9][a-z0-9_-]*`.
 
 For other tier 1 checks, pytest accepts relative paths or node IDs, `-x`,
-and `-k <expression>`; act accepts `-j <job>`. `run_tests` applies the same pytest argument schema
-and returns a digest. With `systemd`, pass `workspace=<workspace ID>` if the
+and `-k <expression>`; act accepts `-j <job>` and defaults to `-j test` with
+`systemd`. `run_tests` applies the same pytest argument schema and returns
+a digest. With `systemd`, pass `workspace=<workspace ID>` if the
 configured `project.repo` is not already a linked worktree under
 `host_workspace_root`. The runner catalog sets execution timeouts;
 `run_tests(timeout_s=...)` only changes the local compatibility timeout.
@@ -283,9 +290,11 @@ Launch developer with an absolute config path:
 - `host_workspace_root` — absolute worktree directory, owned and writable by
   the developer agent user (default `~/.local/share/khonliang/workspaces`).
 - `workspace_commands` — operator-defined tier 0 argv catalog. Use absolute
-  paths to trusted executables outside workspaces that never execute
-  repository code. Defaults use `/usr/bin/git`, `/usr/bin/python3`, and
-  a Ruff executable found outside workspaces at config load.
+  executable paths that resolve under a trusted directory and never execute
+  repository code.
+- `trusted_exec_dirs` — absolute directories used to find default tier 0 tools
+  and validate all tier 0 executables. Defaults to `/usr/local/bin`, `/usr/bin`,
+  and `/bin`. Do not add repository directories or repository virtualenvs.
 - `workspace_commands_enabled` / `workspace_checks_enabled` — independently
   enable tier 0 and tier 1 (both enabled by default).
 - `check_backend` / `sandbox_socket` — select `systemd` with an absolute
@@ -303,9 +312,10 @@ Launch developer with an absolute config path:
 - `bus` — bus endpoint used by the native agent and researcher client.
 - `researcher_mcp` — compatibility connection block for direct MCP paths.
 
-Relative paths other than `host_workspace_root` and `sandbox_socket` are
-resolved against the config file directory. The pipeline refuses to start
-if stores point at a database other than developer's configured database.
+Relative paths other than `host_workspace_root`, `sandbox_socket`, and
+`trusted_exec_dirs` are resolved against the config file directory. The
+pipeline refuses to start if stores point at a database other than
+developer's configured database.
 
 ## Context Economy
 
