@@ -5194,7 +5194,7 @@ class DeveloperAgent(BaseAgent):
 
         try:
             # cwd comes from operator config, not a caller, so the dev-repo guard does not apply.
-            short_sha = GitClient(cwd, allowed_roots=(cwd,)).rev_parse("HEAD")[:12]
+            short_sha = GitClient(Path(cwd), allowed_roots=(Path(cwd),)).rev_parse("HEAD")[:12]
         except GitClientError:
             short_sha = "unknown"
 
