@@ -627,6 +627,8 @@ async def test_sandbox_routes_both_skills_and_never_falls_back(harness_factory, 
             assert "pass workspace=" in missing["error"]
             result = await harness.call("workspace_run", workspace_run)
             assert result["passed"] is True and result["output_tail"] == "1 passed in 0.08s\n"
+            result = await harness.call("workspace_run", {"workspace": entry["workspace"], "check": "act"})
+            assert result["passed"]
             result = await harness.call("run_tests", run_tests)
             assert result["passed"] == 1 and result["returncode"] == 0
             for args in ([], ["dev-test"]):
@@ -638,11 +640,12 @@ async def test_sandbox_routes_both_skills_and_never_falls_back(harness_factory, 
         for skill, args in (("workspace_run", workspace_run), ("run_tests", run_tests)):
             assert "sandbox runner unavailable" in (await harness.call(skill, args))["error"]
 
-    assert len(requests) == 4
+    assert len(requests) == 5
     ids = [request.pop("request_id") for request in requests]
     assert len(set(ids)) == len(ids) and all(UUID(value).version == 4 for value in ids)
     assert requests == [
         {"op": "run", "check": "act", "workspace": str(root), "args": ["-j", "unit"]},
+        {"op": "run", "check": "act", "workspace": str(root), "args": ["-j", "test"]},
         {"op": "run", "check": "pytest", "workspace": str(root),
          "args": ["-x", f"{root / 'a.txt'}::test_one"]},
         {"op": "run", "check": "venv_setup", "workspace": str(root), "args": []},

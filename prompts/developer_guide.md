@@ -173,8 +173,9 @@ outbound network access in the runner catalog. To use another extra, pass
 `extra_args=["name"]` with a name matching `[a-z0-9][a-z0-9_-]*`.
 
 For other tier 1 checks, pytest accepts relative paths or node IDs, `-x`,
-and `-k <expression>`; act accepts `-j <job>`. `run_tests` applies the same pytest argument schema
-and returns a digest. With `systemd`, pass `workspace=<workspace ID>` if the
+and `-k <expression>`; act accepts `-j <job>` and defaults to `-j test` with
+`systemd`. `run_tests` applies the same pytest argument schema and returns
+a digest. With `systemd`, pass `workspace=<workspace ID>` if the
 configured `project.repo` is not already a linked worktree under
 `host_workspace_root`. The runner catalog sets execution timeouts;
 `run_tests(timeout_s=...)` only changes the local compatibility timeout.

@@ -519,6 +519,8 @@ class Workspaces:
         timeout = self.config.workspace_check_timeout_s
         if self.config.check_backend == "systemd":
             assert self.config.sandbox_socket is not None
+            if check == "act" and not extra:
+                extra = ["-j", "test"]
             return await sandbox_check(self.config.sandbox_socket, check=check, workspace=root,
                                        args=extra, timeout_s=timeout)
         if check == "venv_setup":
