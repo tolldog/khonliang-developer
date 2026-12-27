@@ -123,50 +123,56 @@ async def detect_saturation(
 ) -> SaturationResult:
     """Classify the review state of the current head, per reviewer.
 
-    Only each reviewer's latest review on ``head_sha`` counts, so one
-    reviewer's clean pass cannot mask another's open findings, while a
-    reviewer's own later APPROVED/clean pass supersedes their earlier one.
+    A CHANGES_REQUESTED review blocks across pushes until that reviewer
+    approves or the review is dismissed. COMMENTED reviews do not change
+    the formal decision, regardless of their inline comments.
 
-    - ``no_review``: no submitted review targets ``head_sha`` yet (older
-      reviews on previous commits do not count).
-    - ``open_findings``: some reviewer's latest review on head is
-      CHANGES_REQUESTED or left inline comments.
-    - ``clean``: every reviewer's latest review on head left zero inline
-      comments and did not request changes (e.g. Copilot's "generated no
-      new comments").
+    - ``open_findings``: some reviewer has an outstanding change request,
+      or their latest review on ``head_sha`` has inline comments.
+    - ``no_review``: no submitted review targets ``head_sha`` yet and
+      no change request is outstanding.
+    - ``clean``: there is a review on head and neither condition for
+      ``open_findings`` holds.
 
-    Findings written only in a COMMENTED review body (no inline comments)
-    are classified ``clean``; review bodies are not parsed.
-
-    ``findings`` holds inline comments from every reviewer's latest review
-    on head. ``head_sha`` defaults to the PR's current head from ``get_pr``.
+    ``findings`` holds inline comments from each reviewer's latest review
+    on head, excluding dismissed reviews. Review bodies are not parsed.
+    ``head_sha`` defaults to the PR's current head from ``get_pr``.
     """
     if head_sha is None:
         head_sha = (await client.get_pr(repo, pr_number))["head_sha"]
-    round_ = await fetch_new_pr_comments(
-        client, repo, pr_number, since_commit=head_sha,
-    )
-    if not round_.reviews:
-        return SaturationResult(status=SATURATION_NO_REVIEW, head_sha=head_sha)
     ordered = sorted(
-        round_.reviews,
+        await client.list_pr_reviews(repo, pr_number),
         key=lambda r: (_ts(r.submitted_at) or datetime.min.replace(tzinfo=timezone.utc), r.id),
     )
+    change_requesters: set[str] = set()
     per_reviewer: dict[str, GithubReview] = {}
     for r in ordered:
-        per_reviewer.pop(r.reviewer, None)  # re-insert keeps oldest-first order
-        per_reviewer[r.reviewer] = r
+        if r.state == "CHANGES_REQUESTED":
+            change_requesters.add(r.reviewer)
+        elif r.state == "APPROVED":
+            change_requesters.discard(r.reviewer)
+
+        if r.commit_id == head_sha:
+            per_reviewer.pop(r.reviewer, None)  # re-insert keeps oldest-first order
+            per_reviewer[r.reviewer] = r
+
     latest_reviews = list(per_reviewer.values())
-    latest_ids = {r.id for r in latest_reviews}
-    findings = [
-        c for c in round_.comments if c.pull_request_review_id in latest_ids
-    ]
-    if findings or any(r.state == "CHANGES_REQUESTED" for r in latest_reviews):
+    latest_ids = {r.id for r in latest_reviews if r.state != "DISMISSED"}
+    findings = []
+    if latest_ids:
+        findings = [
+            c for c in await client.list_pr_review_comments(repo, pr_number)
+            if c.pull_request_review_id in latest_ids
+        ]
+    if findings or change_requesters:
         status = SATURATION_OPEN_FINDINGS
+    elif not latest_reviews:
+        status = SATURATION_NO_REVIEW
     else:
         status = SATURATION_CLEAN
     return SaturationResult(
-        status=status, head_sha=head_sha, review=ordered[-1],
+        status=status, head_sha=head_sha,
+        review=latest_reviews[-1] if latest_reviews else None,
         findings=findings, reviews=latest_reviews,
     )
 

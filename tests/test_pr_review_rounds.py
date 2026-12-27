@@ -146,14 +146,52 @@ def test_saturation_other_reviewer_clean_keeps_inline_findings():
     assert [f.id for f in res.findings] == [30]
 
 
-def test_saturation_same_reviewer_approval_supersedes_changes_requested():
+@pytest.mark.parametrize("inline", [False, True])
+def test_saturation_same_reviewer_comment_does_not_clear_changes_requested(inline):
+    c = FakeClient(
+        [
+            _review(3, "h2", "2026-05-30T12:00:00Z", state="CHANGES_REQUESTED", reviewer="a"),
+            _review(4, "h2", "2026-05-30T12:30:00Z", reviewer="a"),
+        ],
+        [_comment(40, 4, "2026-05-30T12:30:00Z", sha="h2")] if inline else [],
+    )
+    res = asyncio.run(detect_saturation(c, REPO, 1))
+    assert res.status == SATURATION_OPEN_FINDINGS
+    assert [f.id for f in res.findings] == ([40] if inline else [])
+
+
+@pytest.mark.parametrize("request_head", ["h1", "h2"])
+def test_saturation_same_reviewer_approval_supersedes_changes_requested(request_head):
     c = FakeClient([
-        _review(3, "h2", "2026-05-30T12:00:00Z", state="CHANGES_REQUESTED", reviewer="a"),
+        _review(3, request_head, "2026-05-30T12:00:00Z", state="CHANGES_REQUESTED", reviewer="a"),
         _review(4, "h2", "2026-05-30T12:30:00Z", state="APPROVED", reviewer="a"),
     ])
     res = asyncio.run(detect_saturation(c, REPO, 1))
     assert res.status == SATURATION_CLEAN
     assert res.review.id == 4 and [r.id for r in res.reviews] == [4]
+
+
+def test_saturation_dismissing_change_request_clears_it():
+    request = _review(
+        3, "h2", "2026-05-30T12:00:00Z", state="CHANGES_REQUESTED", reviewer="a",
+    )
+    c = FakeClient([request], [_comment(30, 3, "2026-05-30T12:00:00Z", sha="h2")])
+    assert asyncio.run(detect_saturation(c, REPO, 1)).status == SATURATION_OPEN_FINDINGS
+
+    # GitHub updates the existing review's state when it is dismissed.
+    request.state = "DISMISSED"
+    res = asyncio.run(detect_saturation(c, REPO, 1))
+    assert res.status == SATURATION_CLEAN
+    assert res.findings == []
+
+
+def test_saturation_push_does_not_clear_changes_requested():
+    c = FakeClient([
+        _review(3, "h1", "2026-05-30T12:00:00Z", state="CHANGES_REQUESTED", reviewer="a"),
+    ])
+    res = asyncio.run(detect_saturation(c, REPO, 1))
+    assert res.status == SATURATION_OPEN_FINDINGS
+    assert res.review is None
 
 
 def test_saturation_commented_body_only_is_clean():
