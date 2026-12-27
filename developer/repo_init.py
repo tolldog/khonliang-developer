@@ -94,13 +94,17 @@ def parse_github_repo(url: str) -> str:
 _GIT_PREFIX = ("git", "--no-optional-locks", "-c", "core.fsmonitor=false")
 
 
-def _git(root: Path, *args: str, stdin: Optional[str] = None) -> subprocess.CompletedProcess:
+def _git(
+    root: Path, *args: str, stdin: Optional[str] = None, index_file: Optional[Path] = None,
+) -> subprocess.CompletedProcess:
     env = {
         **os.environ,
         "GIT_OPTIONAL_LOCKS": "0",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_NO_LAZY_FETCH": "1",
     }
+    if index_file is not None:
+        env["GIT_INDEX_FILE"] = str(index_file)
     try:
         return subprocess.run(
             [*_GIT_PREFIX, *args], cwd=root, env=env, input=stdin,
@@ -110,8 +114,10 @@ def _git(root: Path, *args: str, stdin: Optional[str] = None) -> subprocess.Comp
         raise RepoInitError(f"git {args[0]} failed in {root}: {e}") from e
 
 
-def _git_out(root: Path, *args: str, stdin: Optional[str] = None) -> str:
-    proc = _git(root, *args, stdin=stdin)
+def _git_out(
+    root: Path, *args: str, stdin: Optional[str] = None, index_file: Optional[Path] = None,
+) -> str:
+    proc = _git(root, *args, stdin=stdin, index_file=index_file)
     if proc.returncode != 0:
         raise RepoInitError(
             f"git {args[0]} failed in {root}: {redact_url(proc.stderr.strip())}"
@@ -584,6 +590,7 @@ async def audit_repo(
         "mode": "reconcile",
         "read_only": True,
         "repo": repo,
+        "default_branch": str(repo_data.get("default_branch") or ""),
         "url": str(repo_data.get("html_url") or f"https://github.com/{repo}"),
         "clone_url": str(repo_data.get("clone_url") or f"https://github.com/{repo}.git"),
         "local_dir": str(root),

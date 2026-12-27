@@ -32,11 +32,14 @@ Nothing in this module writes unless ``options.apply`` is true.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Awaitable, Callable, Optional
 
-from developer.project_store import ProjectStore
+from developer import repo_init
+from developer.project_store import PROJECT_ROLE_APP, ProjectStore, RepoRef
 from developer.repo_init import TEMPLATE_GITIGNORE, TEMPLATES
 
 STEP_APPLIED = "applied"
@@ -149,6 +152,59 @@ def initial_files(template: str, repo_name: str, description: str = "") -> dict[
     return files
 
 
+def _restriction_names(restrictions: dict) -> dict:
+    return {
+        key: [entry[field] for entry in restrictions[key]]
+        for key, field in (("users", "login"), ("teams", "slug"), ("apps", "slug"))
+        if key in restrictions
+    }
+
+
+def protection_put_body(existing: dict | None) -> dict:
+    """Translate the GET representation without resetting unrelated protection."""
+    existing = existing or {}
+    status_checks = existing.get("required_status_checks")
+    checks = None
+    if status_checks is not None:
+        checks = {key: status_checks[key] for key in ("strict", "contexts") if key in status_checks}
+        if "checks" in status_checks:
+            # GET's null app_id means unrestricted. In PUT, omitting app_id
+            # may select a recently observed app; -1 explicitly allows any app.
+            checks["checks"] = [
+                {"context": check["context"], "app_id": -1 if check.get("app_id") is None else check["app_id"]}
+                for check in status_checks["checks"]
+            ]
+
+    reviews = {"required_approving_review_count": 0}
+    old_reviews = existing.get("required_pull_request_reviews") or {}
+    for key in (
+        "dismiss_stale_reviews", "require_code_owner_reviews",
+        "required_approving_review_count", "require_last_push_approval",
+    ):
+        if key in old_reviews:
+            reviews[key] = old_reviews[key]
+    for key in ("dismissal_restrictions", "bypass_pull_request_allowances"):
+        if old_reviews.get(key) is not None:
+            reviews[key] = _restriction_names(old_reviews[key])
+
+    restrictions = existing.get("restrictions")
+    body = {
+        "required_status_checks": checks,
+        "enforce_admins": (existing.get("enforce_admins") or {}).get("enabled", False),
+        "required_pull_request_reviews": reviews,
+        "restrictions": _restriction_names(restrictions) if restrictions is not None else None,
+        "allow_force_pushes": False,
+        "allow_deletions": (existing.get("allow_deletions") or {}).get("enabled", False),
+    }
+    for key in (
+        "required_linear_history", "block_creations", "required_conversation_resolution",
+        "lock_branch", "allow_fork_syncing",
+    ):
+        if existing.get(key) is not None:
+            body[key] = existing[key]["enabled"]
+    return body
+
+
 async def apply_defaults(audit: dict, *, ports: ApplyPorts, options: ApplyOptions) -> dict[str, Any]:
     """Apply what ``audit`` reports missing/drifted; see module docstring.
 
@@ -163,10 +219,173 @@ async def apply_defaults(audit: dict, *, ports: ApplyPorts, options: ApplyOption
           "failed": [names with status failed],
           "webhook": {"hook_id", "action"} | None,
           "project_registered": bool,                 # registered now or already
-          "next_steps": [str],                        # failed/skipped fixes + operator steps
+          "next_steps": [str],                        # failed/skipped/planned fixes + operator steps
         }
     """
-    raise NotImplementedError
+    repo = audit["repo"]
+    repo_name = repo.split("/", 1)[1]
+    checks = {check["name"]: check for check in audit["checks"]}
+    land_files = ports.land_files
+    next_steps: dict[str, str] = {}
+    files: dict[str, str] = {}
+    pending_files: list[dict[str, str]] = []
+    webhook = None
+
+    async def apply_step(name: str, check: dict, step: dict[str, str]) -> None:
+        nonlocal webhook
+        status = check.get("status")
+        detail = check.get("detail", "")
+        fix = check.get("fix")
+        step["detail"] = detail
+        if status == repo_init.STATUS_OK:
+            step["status"] = STEP_ALREADY_OK
+            return
+        next_steps[name] = fix or detail or "re-run the audit and review this step"
+        if status == repo_init.STATUS_SKIPPED:
+            step["status"] = STEP_SKIPPED
+            return
+        if status not in (repo_init.STATUS_MISSING, repo_init.STATUS_DRIFT):
+            step.update(status=STEP_SKIPPED, detail="current state unreadable; not applying blind")
+            next_steps[name] = "restore read access and re-run the audit"
+            return
+        if name == "readme" and status == repo_init.STATUS_DRIFT:
+            step["status"] = STEP_SKIPPED
+            next_steps[name] = "review the existing README.md manually"
+            return
+        if name == "codeowners_copilot" and status == repo_init.STATUS_DRIFT:
+            step["status"] = STEP_SKIPPED
+            next_steps[name] = "add @copilot to the existing CODEOWNERS manually"
+            return
+        if name == "webhook" and status == repo_init.STATUS_DRIFT and "collapse duplicate" in (fix or ""):
+            step["status"] = STEP_SKIPPED
+            return
+        if name == "project_registration" and not ports.register_path:
+            step.update(status=STEP_SKIPPED, detail="no checkout path to register")
+            next_steps[name] = "provide a local checkout path to register"
+            return
+        if not options.apply:
+            step["status"] = STEP_PLANNED
+            return
+
+        if name in FILE_STEPS:
+            if land_files is None:
+                step.update(status=STEP_SKIPPED, detail=ports.land_files_reason)
+                next_steps[name] = ports.land_files_reason or next_steps[name]
+                return
+            if name == "readme":
+                files["README.md"] = readme_text(repo_name, options.description, options.template)
+            elif name == "gitignore":
+                existing = ports.read_head_file(".gitignore") if ports.read_head_file else None
+                ignore = gitignore_text(options.template, existing)
+                if ignore is None:
+                    step.update(status=STEP_ALREADY_OK, detail="template entries already present")
+                    return
+                files[".gitignore"] = ignore
+            else:
+                files[CODEOWNERS_PATH] = CODEOWNERS_TEXT
+            pending_files.append(step)
+            return
+
+        if name == "default_branch":
+            await ports.github.update_repo(repo, default_branch=options.default_branch)
+            detail = f"default branch set to {options.default_branch}"
+        elif name == "merge_settings":
+            await ports.github.update_repo(repo, **SQUASH_ONLY)
+            detail = "enabled squash merges only"
+        elif name == "branch_protection":
+            branch = options.default_branch
+            existing = await ports.github.get_branch_protection(repo, branch)
+            await ports.github.set_branch_protection(repo, branch, protection_put_body(existing))
+            detail = f"{branch}: PR required, no force-push"
+        elif name == "webhook":
+            result = await ports.webhook_install(repo)
+            action = result.get("action")
+            problem = result.get("error") or result.get("detail")
+            webhook = {"hook_id": result.get("hook_id"), "action": action or "error"}
+            if problem or action not in ("created", "repaired", "skipped", "duplicate"):
+                raise RuntimeError(problem or f"webhook install returned action {action!r}")
+            detail = f"webhook {action} (hook_id={webhook['hook_id']})"
+            if action == "skipped":
+                step.update(status=STEP_ALREADY_OK, detail=detail)
+                return
+            if action == "duplicate":
+                step.update(status=STEP_SKIPPED, detail=detail)
+                next_steps[name] = "collapse duplicate bus hooks manually"
+                return
+        elif name == "project_registration":
+            ref = RepoRef(path=ports.register_path, role=PROJECT_ROLE_APP, install_name=repo_name)
+            if ports.projects.exists(options.project_slug):
+                ports.projects.add_repo(options.project_slug, ref)
+            else:
+                ports.projects.create(options.project_slug, [ref])
+            detail = f"registered checkout in project {options.project_slug!r}"
+        step.update(status=STEP_APPLIED, detail=detail)
+
+    steps = []
+    for name in STEP_NAMES:
+        step = {"name": name}
+        steps.append(step)
+        try:
+            await apply_step(name, checks.get(name, {}), step)
+        except Exception as e:
+            step.update(status=STEP_FAILED, detail=str(e))
+        if name == FILE_STEPS[-1] and pending_files and land_files is not None:
+            try:
+                result = await land_files(files, FILES_COMMIT_MESSAGE)
+                detail = result["detail"]
+                if result.get("url") and result["url"] not in detail:
+                    detail = f"{detail}: {result['url']}"
+                status = STEP_APPLIED
+            except Exception as e:
+                detail, status = str(e), STEP_FAILED
+            for pending in pending_files:
+                pending.update(status=status, detail=detail)
+
+    for step in steps:
+        step["detail"] = repo_init.redact_url(step["detail"])
+
+    return {
+        "mode": audit["mode"],
+        "repo": repo,
+        "url": repo_init.redact_url(audit["url"]),
+        "clone_url": repo_init.redact_url(audit["clone_url"]),
+        "dry_run": not options.apply,
+        "steps": steps,
+        "defaults_applied": [s["name"] for s in steps if s["status"] == STEP_APPLIED],
+        "planned": [s["name"] for s in steps if s["status"] == STEP_PLANNED],
+        "failed": [s["name"] for s in steps if s["status"] == STEP_FAILED],
+        "webhook": webhook,
+        "project_registered": steps[-1]["status"] in (STEP_APPLIED, STEP_ALREADY_OK),
+        "next_steps": [
+            f"{s['name']}: {repo_init.redact_url(next_steps.get(s['name'], 're-run this step'))}"
+            for s in steps if s["status"] in (STEP_FAILED, STEP_SKIPPED, STEP_PLANNED)
+        ] + list(repo_init.OPERATOR_NEXT_STEPS),
+    }
+
+
+def _files_commit(root: Path, parent: str, files: dict[str, str], message: str) -> str:
+    git = repo_init._git_out
+    for identity in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+        if repo_init._git(root, "var", identity).returncode != 0:
+            raise repo_init.RepoInitError("configure git user.name and user.email to create the defaults commit")
+    with TemporaryDirectory(prefix="repo-init-") as tmp:
+        index_file = Path(tmp) / "index"
+        git(root, "read-tree", parent, index_file=index_file)
+        for path, text in files.items():
+            blob = git(root, "hash-object", "-w", "--stdin", stdin=text).strip()
+            git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", index_file=index_file)
+        tree = git(root, "write-tree", index_file=index_file).strip()
+    return git(root, "commit-tree", tree, "-p", parent, "-m", message).strip()
+
+
+def _push_files_commit(root: Path, sha: str, branch: str, repo: str) -> None:
+    urls = repo_init._git_out(root, "remote", "get-url", "--push", "--all", "origin").splitlines()
+    if len(urls) != 1 or repo_init.parse_github_repo(urls[0]).lower() != repo.lower():
+        raise repo_init.RepoInitError(f"origin must have exactly one push URL for {repo}")
+    repo_init._git_out(
+        root, "push", "--no-verify", "--no-follow-tags", "--recurse-submodules=no",
+        "origin", f"{sha}:refs/heads/{branch}",
+    )
 
 
 async def reconcile_repo(
@@ -188,4 +407,63 @@ async def reconcile_repo(
     ``refs/heads/<branch>`` on origin (default: ``git push``); tests inject it.
     Returns the apply report plus ``"audit"`` (the audit dict).
     """
-    raise NotImplementedError
+    audit = await repo_init.audit_repo(
+        remote_url=remote_url, local_dir=local_dir, github=github, webhook_audit=webhook_audit,
+        projects=projects, project_slug=options.project_slug, default_branch=options.default_branch,
+        template=options.template, install_webhook=options.install_webhook,
+        enforce_pr_workflow=options.enforce_pr_workflow, register_project=options.register_project,
+        enable_copilot_review=options.enable_copilot_review,
+    )
+    branch = options.default_branch.strip()
+    if branch != options.default_branch:
+        options = replace(options, default_branch=branch)
+    root, commit, repo = Path(audit["local_dir"]), audit["commit"], audit["repo"]
+    ports = ApplyPorts(
+        github=github, webhook_install=webhook_install, projects=projects,
+        read_head_file=repo_init._HeadTree(root, commit).read, register_path=audit["local_dir"],
+    )
+
+    async def land_files(files: dict[str, str], message: str) -> dict:
+        sha = await asyncio.to_thread(_files_commit, root, commit, files, message)
+        if push_commit is None:
+            await asyncio.to_thread(_push_files_commit, root, sha, FILES_BRANCH, repo)
+        else:
+            await push_commit(root, sha, FILES_BRANCH)
+        try:
+            pr = await github.create_pr(
+                repo, title=message, body="Adds the missing repository default files from repo_init.",
+                head=FILES_BRANCH, base=branch, draft=True,
+            )
+        except Exception as e:
+            raise repo_init.RepoInitError(
+                f"pushed {FILES_BRANCH}, but could not open the draft PR: {e}"
+            ) from e
+        return {"detail": "opened a draft PR", "url": pr["html_url"]}
+
+    if options.apply and any(
+        check["name"] in FILE_STEPS and (
+            check["status"] == repo_init.STATUS_MISSING
+            or (check["name"] == "gitignore" and check["status"] == repo_init.STATUS_DRIFT)
+        )
+        for check in audit["checks"]
+    ):
+        try:
+            validated_root, validated_commit = repo_init._validate_local_clone(str(root), repo)
+            if (validated_root, validated_commit) != (root, commit):
+                raise repo_init.RepoInitError("checkout changed since the audit; re-run the audit")
+            if not audit["default_branch"]:
+                raise repo_init.RepoInitError("verify the GitHub default branch before opening a draft PR")
+            if FILES_BRANCH in (branch, audit["default_branch"]):
+                raise repo_init.RepoInitError(f"{FILES_BRANCH} is reserved for the defaults PR; use a different default branch")
+            tracking_ref = f"refs/remotes/origin/{branch}"
+            tracking = repo_init._git(root, "show-ref", "--verify", "--hash", tracking_ref)
+            if tracking.returncode != 0 or tracking.stdout.strip() != commit:
+                raise repo_init.RepoInitError(f"HEAD must match {tracking_ref}; fetch and check out that commit")
+        except repo_init.RepoInitError as e:
+            ports.land_files_reason = str(e)
+        else:
+            ports.land_files = land_files
+
+    report = await apply_defaults(audit, ports=ports, options=options)
+    report["audit"] = audit
+    return report

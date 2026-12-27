@@ -931,6 +931,34 @@ class GithubClient:
             raise err from e
         return self._json_object(resp, f"get_branch_protection({repo}, {branch})")
 
+    # -- repository settings (writes; fr_khonliang-developer_e1666c62) --
+
+    async def update_repo(self, repo: str, **fields: Any) -> dict:
+        """Patch repository settings and return GitHub's raw JSON object."""
+        owner, name = self._split_repo(repo)
+        context = f"update_repo({repo})"
+        try:
+            resp = await self._client().rest.repos.async_update(owner=owner, repo=name, **fields)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            raise classify_github_error(e, context) from e
+        return self._json_object(resp, context)
+
+    async def set_branch_protection(self, repo: str, branch: str, body: dict) -> dict:
+        """Replace branch protection with a complete PUT payload."""
+        owner, name = self._split_repo(repo)
+        context = f"set_branch_protection({repo}, {branch})"
+        try:
+            resp = await self._client().rest.repos.async_update_branch_protection(
+                owner=owner, repo=name, branch=branch, data=body,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            raise classify_github_error(e, context) from e
+        return self._json_object(resp, context)
+
     @staticmethod
     def _json_object(resp: Any, context: str) -> dict:
         try:
