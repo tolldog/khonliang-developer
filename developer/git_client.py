@@ -25,7 +25,7 @@ import logging
 import os.path
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +147,7 @@ class GitGuardError(GitClientError):
     """
 
 
-# Branches that ``push`` refuses to write to without explicit
+# Branches that ``commit`` and ``push`` refuse to write to without explicit
 # ``allow_main=True``. Single source of truth so callers and tests
 # agree. Adding a project-level branch_protection config is a
 # future extension; keeping the list constant avoids a config
@@ -186,9 +186,26 @@ class GitClient:
     don't need to know GitPython's object model.
     """
 
-    def __init__(self, cwd: str | Path):
-        self.cwd = Path(cwd).resolve()
+    def __init__(self, cwd: str | Path, *, allowed_roots: Iterable[Path] | None = None):
+        self._allowed_roots = (
+            tuple(path.resolve() for path in allowed_roots)
+            if allowed_roots is not None else None
+        )
+        if self._allowed_roots is None:
+            self.cwd = Path(cwd).resolve()
+        else:
+            try:
+                self.cwd = Path(cwd).resolve()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                raise GitGuardError("cwd_not_allowed") from None
+            self._require_allowed(self.cwd)
         self._repo: Any = None  # lazy: git.Repo
+
+    def _require_allowed(self, path: Path) -> None:
+        if self._allowed_roots is not None and not any(
+            root != root.parent and path.is_relative_to(root) for root in self._allowed_roots
+        ):
+            raise GitGuardError("cwd_not_allowed")
 
     def _get_repo(self) -> Any:
         if self._repo is None:
@@ -208,13 +225,15 @@ class GitClient:
                 # too (a common tool/editor invocation), not just the root — so
                 # the safe.directory trust below (and every command) works from a
                 # subdirectory. A cwd in no repo still raises InvalidGitRepositoryError.
-                self._repo = Repo(
-                    str(self.cwd), search_parent_directories=True
-                )
+                repo = Repo(str(self.cwd), search_parent_directories=True)
             except InvalidGitRepositoryError as e:
                 raise GitNotFoundError(f"not a git repository: {self.cwd}") from e
             except NoSuchPathError as e:
                 raise GitNotFoundError(f"path does not exist: {self.cwd}") from e
+            # Working-directory Git skills are worktree-only. Reject a bare
+            # repo before invoking its Git commands or trusting its config.
+            if self._allowed_roots is not None and repo.bare:
+                raise GitGuardError("cwd_not_allowed")
             # Trust this working tree for every git command issued through the
             # repo. The deployed agent runs as a service user (`khonliang`) while
             # the repos it operates on are owned by the developer's login user, so
@@ -235,14 +254,28 @@ class GitClient:
             # nested ``cwd`` (a common tool/editor invocation) would leave the
             # root untrusted and still fail. ``working_tree_dir`` is the resolved
             # top-level (read from the already-open repo, no extra git shell-out);
-            # fall back to ``self.cwd`` for the bare-repo edge where it's None.
-            repo_root = self._repo.working_tree_dir or str(self.cwd)
-            self._repo.git.update_environment(
-                GIT_CONFIG_COUNT="1",
+            # a bare repo instead uses its Git directory.
+            repo_root = Path(repo.working_tree_dir or repo.git_dir).resolve()
+            # A cwd inside the boundary must not discover a Git repo above it.
+            self._require_allowed(repo_root)
+            repo.git.update_environment(
+                GIT_CONFIG_COUNT="2",
                 GIT_CONFIG_KEY_0="safe.directory",
                 GIT_CONFIG_VALUE_0=str(repo_root),
+                GIT_CONFIG_KEY_1="safe.bareRepository",
+                GIT_CONFIG_VALUE_1="explicit",
             )
+            self._repo = repo
         return self._repo
+
+    def require_worktree_root(self) -> Path:
+        """Require an existing, non-bare checkout rooted at the requested cwd."""
+        if self.cwd == self.cwd.parent:
+            raise GitGuardError("repo_path must not be the filesystem root")
+        repo = self._get_repo()
+        if repo.bare or Path(repo.working_tree_dir).resolve() != self.cwd:
+            raise GitGuardError("repo_path must be the root of an existing non-bare Git worktree")
+        return self.cwd
 
     # ------------------------------------------------------------------
     # Introspection — safe, read-only
@@ -667,6 +700,7 @@ class GitClient:
         co_authors: Optional[list[str]] = None,
         amend: bool = False,
         branch_hint: str = "",
+        allow_main: bool = False,
     ) -> GitCommit:
         """Commit the staged changes.
 
@@ -680,20 +714,25 @@ class GitClient:
         cwd's current branch doesn't match. Catches the wrong-cwd
         composition where a chained pipeline references one branch in
         the message but lands the commit on a different branch.
-        Empty string disables the check (legacy callers).
+        Empty string disables the hint check, not protected-branch checks.
+        ``allow_main=True`` explicitly permits commits on main or master.
         """
         repo = self._get_repo()
         if not message or not message.strip():
             raise GitClientError("commit requires a non-empty message")
-        if branch_hint:
-            current = self.current_branch()
-            if current != branch_hint:
-                raise GitGuardError(
-                    f"branch_hint mismatch: expected {branch_hint!r}, "
-                    f"cwd is on {current!r}. Refusing the commit so a "
-                    f"wrong-cwd pipeline doesn't land work on the wrong "
-                    f"branch. Switch branches or correct the hint."
-                )
+        current = self.current_branch()
+        if branch_hint and current != branch_hint:
+            raise GitGuardError(
+                f"branch_hint mismatch: expected {branch_hint!r}, "
+                f"cwd is on {current!r}. Refusing the commit so a "
+                f"wrong-cwd pipeline doesn't land work on the wrong "
+                f"branch. Switch branches or correct the hint."
+            )
+        if current in PROTECTED_BRANCHES and not allow_main:
+            raise GitGuardError(
+                f"commit refused: {current!r} is a protected branch. "
+                "Use a feature branch or explicitly pass allow_main=True."
+            )
 
         # Pre-check for empty staging — GitPython's index.commit happily
         # creates empty commits; we want to refuse explicitly so callers

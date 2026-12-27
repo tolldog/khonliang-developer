@@ -90,14 +90,23 @@ def test_non_git_directory_raises_not_found(tmp_path):
         c.status()
 
 
+def test_guard_refuses_parent_repository_above_allowed_root(repo_path):
+    allowed = repo_path / "allowed"
+    allowed.mkdir()
+    with pytest.raises(GitGuardError, match="^cwd_not_allowed$"):
+        GitClient(allowed, allowed_roots=[allowed]).status()
+
+
 def test_get_repo_injects_safe_directory(client, repo_path):
     """Cross-user fix (dog_956a7748): every git command through the client trusts
     the repo via safe.directory, so the service user (khonliang) isn't refused a
     login-user-owned repo as 'dubious ownership'. Scoped to the repo, not '*'."""
     env = client._get_repo().git.environment()
-    assert env.get("GIT_CONFIG_COUNT") == "1"
+    assert env.get("GIT_CONFIG_COUNT") == "2"
     assert env.get("GIT_CONFIG_KEY_0") == "safe.directory"
     assert env.get("GIT_CONFIG_VALUE_0") == str(repo_path.resolve())
+    assert env.get("GIT_CONFIG_KEY_1") == "safe.bareRepository"
+    assert env.get("GIT_CONFIG_VALUE_1") == "explicit"
 
 
 def test_safe_directory_is_repo_root_even_from_subdir(repo_path):
@@ -404,7 +413,7 @@ def test_stage_and_commit(client, repo_path):
     s = client.status()
     assert "staged.txt" in s.staged
 
-    commit = client.commit("feat: add staged.txt")
+    commit = client.commit("feat: add staged.txt", allow_main=True)
     assert commit.message == "feat: add staged.txt"
     assert client.status().staged == []
 
@@ -417,7 +426,7 @@ def test_stage_handles_unstaged_deletion(client, repo_path):
     """
     (repo_path / "gone.txt").write_text("x\n")
     client.stage(["gone.txt"])
-    client.commit("feat: add gone.txt")
+    client.commit("feat: add gone.txt", allow_main=True)
 
     (repo_path / "gone.txt").unlink()
     client.stage(["gone.txt"])
@@ -426,7 +435,7 @@ def test_stage_handles_unstaged_deletion(client, repo_path):
     # (see status()'s XY-code parsing) — the commit below is the real
     # assertion that the deletion was actually staged, not left dirty.
     assert "gone.txt" in s.deleted
-    commit = client.commit("chore: remove gone.txt")
+    commit = client.commit("chore: remove gone.txt", allow_main=True)
     assert commit.message == "chore: remove gone.txt"
     assert not (repo_path / "gone.txt").exists()
     assert client.status().is_dirty is False
@@ -445,7 +454,7 @@ def test_stage_handles_dangling_symlink(client, repo_path):
     s = client.status()
     assert "broken_link" in s.staged
 
-    commit = client.commit("feat: add broken symlink")
+    commit = client.commit("feat: add broken symlink", allow_main=True)
     assert commit.message == "feat: add broken symlink"
     assert client.status().staged == []
 
@@ -470,7 +479,7 @@ def test_commit_empty_message_raises(client, repo_path):
 
 def test_commit_nothing_staged_raises(client):
     with pytest.raises(GitClientError, match="no staged changes"):
-        client.commit("nothing")
+        client.commit("nothing", allow_main=True)
 
 
 def test_commit_with_co_authors_appends_trailers(client, repo_path):
@@ -479,6 +488,7 @@ def test_commit_with_co_authors_appends_trailers(client, repo_path):
     commit = client.commit(
         "feat: co-authored",
         co_authors=["Claude <claude@example.com>"],
+        allow_main=True,
     )
     assert "Co-Authored-By: Claude <claude@example.com>" in commit.full_message
 
@@ -681,20 +691,25 @@ def test_commit_refuses_branch_hint_mismatch(client, repo_path):
 
 
 def test_commit_branch_hint_match_succeeds(client, repo_path):
+    client.checkout("feat/test", new_branch=True)
     (repo_path / "b.txt").write_text("hi\n")
     client.stage(["b.txt"])
-    commit = client.commit("subject", branch_hint="main")
+    commit = client.commit("subject", branch_hint="feat/test")
     assert commit.message == "subject"
 
 
-def test_commit_no_branch_hint_skips_check(client, repo_path):
-    """Empty branch_hint preserves the legacy behavior — callers that
-    haven't migrated still work.
-    """
+@pytest.mark.parametrize("branch", ["main", "master"])
+def test_commit_protects_main_and_master_without_a_branch_hint(client, repo_path, branch):
+    if branch != "main":
+        client.checkout(branch, new_branch=True)
+    previous_head = client.rev_parse("HEAD")
     (repo_path / "b.txt").write_text("hi\n")
     client.stage(["b.txt"])
-    commit = client.commit("subject")
-    assert commit.message == "subject"
+    with pytest.raises(GitGuardError, match="protected branch"):
+        client.commit("subject")
+    assert client.rev_parse("HEAD") == previous_head
+    assert client.status().staged == ["b.txt"]
+    assert client.commit("subject", allow_main=True).message == "subject"
 
 
 def test_push_refuses_main_without_allow_main(client, repo_path):

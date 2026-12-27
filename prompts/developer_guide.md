@@ -120,6 +120,29 @@ Prefer `run_tests` over raw pytest output in long LLM sessions. Raw logs should
 be stored as artifacts or files; the prompt should receive a compact failure
 summary and a reference.
 
+### Laptop sessions on the development host
+
+1. Register the root of an existing non-bare checkout with `dev_repos_register`.
+2. Call `workspace_create(repo, branch, base="main")` and keep both its
+   workspace ID and absolute path.
+3. Use `workspace_read`, `workspace_list_files`, `workspace_patch`, and
+   `workspace_write` with the workspace ID. For checks, call
+   `workspace_run(workspace, check="act")` and set the MCP timeout above the
+   server check timeout (900 seconds by default).
+4. Pass the absolute workspace path as `cwd` to `git_pr_commit_push`, then
+   call `maybe_update_pr` from the clean worktree. Set `set_upstream=true` on
+   the first push. Use `workspace_status` and `workspace_remove` to inspect
+   and clean up the worktree.
+
+Git skills, `review_staged_diff`, and session checkpoints require `cwd` inside
+a registered repo or the host workspace root; other locations return
+`cwd_not_allowed`. `git_commit` requires `allow_main=true` on main or master.
+
+**Trust boundary:** `workspace_run` (pytest and act) executes repo-defined
+code with the `khonliang` user's privileges and access to its credentials.
+These MCP skills grant shell-level access as `khonliang`; they are not a
+sandbox. Only trusted clients and repositories should use them.
+
 ## PR Review Iteration Loop
 
 Captured 2026-05-03 from a 13+9-pass cross-vendor (Claude → Copilot)
@@ -225,15 +248,19 @@ Launch developer with an absolute config path:
 `config.yaml` contains:
 
 - `db_path` — developer's own SQLite file.
-- `workspace_root` — parent directory for local repos.
+- `workspace_root` — parent directory for local repos; not a Git allowlist.
+- `host_workspace_root` — absolute worktree directory, owned and writable by
+  the developer agent user (default `/opt/khonliang/workspaces`).
+- `workspace_checks` / `workspace_check_timeout_s` — operator-defined check
+  commands (default `pytest` and `act`) and the check timeout in seconds.
 - `projects` — repo and spec directory paths.
 - `models` — model names reserved for evaluation and review workflows.
 - `bus` — bus endpoint used by the native agent and researcher client.
 - `researcher_mcp` — compatibility connection block for direct MCP paths.
 
-All relative paths are resolved against the config file directory. The pipeline
-refuses to start if stores point at a database other than developer's configured
-database.
+Relative paths other than `host_workspace_root` are resolved against the config
+file directory. The pipeline refuses to start if stores point at a database
+other than developer's configured database.
 
 ## Context Economy
 
