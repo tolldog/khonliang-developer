@@ -83,6 +83,7 @@ class GithubReview:
     state: str                      # APPROVED | CHANGES_REQUESTED | COMMENTED | PENDING
     body: str
     submitted_at: str | None        # ISO8601 string; None if still draft
+    commit_id: str = ""             # head SHA the review was submitted against
 
 
 @dataclass
@@ -104,6 +105,7 @@ class GithubReviewComment:
     body: str
     created_at: str
     pull_request_review_id: int | None = None
+    commit_id: str = ""              # commit the comment is anchored to
 
 
 @dataclass
@@ -271,36 +273,44 @@ class GithubClient:
         """Return all submitted reviews on a PR as normalized records.
 
         ``repo`` is ``"owner/name"``. Excludes pending (draft) reviews by
-        default — those have no ``submitted_at``.
+        default — those have no ``submitted_at``. Paginates so long-lived
+        PRs don't drop the newest reviews past the first page.
         """
         owner, name = self._split_repo(repo)
-        try:
-            resp = await self._client().rest.pulls.async_list_reviews(
-                owner=owner, repo=name, pull_number=pr_number,
-            )
-        except asyncio.CancelledError:
-            # CancelledError subclasses Exception (since 3.8); never
-            # convert cooperative cancellation into GithubClientError.
-            raise
-        except Exception as e:
-            raise classify_github_error(e, f"list_pr_reviews({repo}#{pr_number})") from e
-
         result: list[GithubReview] = []
-        for r in resp.parsed_data:
-            if r.submitted_at is None:
-                continue  # still drafting, skip
-            result.append(
-                GithubReview(
-                    id=r.id,
-                    pr_number=pr_number,
-                    repo=repo,
-                    reviewer=r.user.login if r.user else "unknown",
-                    state=r.state,
-                    body=r.body or "",
-                    submitted_at=_as_iso(r.submitted_at),
+        page = 1
+        while True:
+            try:
+                resp = await self._client().rest.pulls.async_list_reviews(
+                    owner=owner, repo=name, pull_number=pr_number,
+                    per_page=100, page=page,
                 )
-            )
-        return result
+                batch = resp.parsed_data  # lazy validation; keep inside classify scope
+            except asyncio.CancelledError:
+                # CancelledError subclasses Exception (since 3.8); never
+                # convert cooperative cancellation into GithubClientError.
+                raise
+            except Exception as e:
+                raise classify_github_error(e, f"list_pr_reviews({repo}#{pr_number})") from e
+
+            for r in batch:
+                if r.submitted_at is None:
+                    continue  # still drafting, skip
+                result.append(
+                    GithubReview(
+                        id=r.id,
+                        pr_number=pr_number,
+                        repo=repo,
+                        reviewer=r.user.login if r.user else "unknown",
+                        state=r.state,
+                        body=r.body or "",
+                        submitted_at=_as_iso(r.submitted_at),
+                        commit_id=getattr(r, "commit_id", None) or "",
+                    )
+                )
+            if len(batch) < 100:
+                return result
+            page += 1
 
     async def list_pr_review_comments(
         self, repo: str, pr_number: int,
@@ -342,6 +352,7 @@ class GithubClient:
                         body=c.body or "",
                         created_at=_as_iso(c.created_at),
                         pull_request_review_id=getattr(c, "pull_request_review_id", None),
+                        commit_id=getattr(c, "commit_id", None) or "",
                     )
                     for c in resp.parsed_data
                 ]
