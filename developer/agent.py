@@ -118,6 +118,90 @@ def _unwrap(envelope: Any) -> Any:
     return envelope
 
 
+def workflow_guides() -> list[dict[str, Any]]:
+    """Canonical multi-step workflows surfaced by ``welcome``
+    (fr_khonliang-developer_fa644d9c).
+
+    Every ``skills`` / ``related_skills`` entry must name a skill in
+    developer's own registry (enforced by a unit test). ``notes`` add
+    pointers to repository docs or code and describe relevant skill behavior.
+    Built fresh per call so a caller mutating the payload cannot leak into
+    later responses.
+    """
+    return [
+        {
+            "name": "feature_cycle",
+            "summary": (
+                "FR -> milestone -> branch -> implement -> pre-push review "
+                "-> PR -> Copilot review loop -> merge"
+            ),
+            "steps": [
+                {"do": "Pick or file an FR",
+                 "skills": ["promote_fr", "next_fr_local", "work_units"]},
+                {"do": "Bundle into milestone + draft spec",
+                 "skills": ["propose_milestone_from_work_unit",
+                            "draft_spec_from_milestone"]},
+                {"do": "Branch + implement",
+                 "skills": ["git_create_branch", "git_checkout", "run_tests"]},
+                {"do": "Stage explicit paths, then pre-push review of the "
+                       "staged diff (gate on zero concerns)",
+                 "skills": ["git_stage", "review_staged_diff"],
+                 "notes": "review_staged_diff sends the raw git diff --cached "
+                          "output to reviewer.review_diff."},
+                {"do": "Commit the reviewed staged diff with an "
+                       "Agent-Reviewed-by trailer; push",
+                 "skills": ["git_commit", "git_push"]},
+                {"do": "Confirm a clean worktree (maybe_update_pr commits "
+                       "ANY leftover changes, bypassing review), then open "
+                       "the PR; it requests Copilot review on create",
+                 "skills": ["git_status", "maybe_update_pr"]},
+                {"do": "Wait for Copilot review (event-driven); if an "
+                       "existing PR was reused with no review pending, "
+                       "request one first",
+                 "skills": ["request_copilot_review", "watch_pr_fleet",
+                            "pr_fleet_status"],
+                 "notes": "watch_pr_fleet publishes pr.* bus events on "
+                          "transitions; pr_fleet_status gives a snapshot."},
+                {"do": "Read review -> fix immediately -> stage + re-review "
+                       "-> commit + push -> re-request",
+                 "skills": ["git_stage", "review_staged_diff", "git_commit",
+                            "git_push", "request_copilot_review"],
+                 "notes": "In each round, fix review findings immediately, "
+                          "stage the fixes, and re-run the staged pre-push "
+                          "review before pushing."},
+                {"do": "Iterate until saturation, then merge",
+                 "skills": ["pr_ready", "merge_pr"],
+                 "notes": "See detect_saturation in developer/pr_review_rounds.py "
+                          "for clean, no-review, and open-findings criteria."},
+            ],
+            "related_skills": ["review_milestone_scope", "audit_repo_hygiene",
+                               "prepare_development_handoff",
+                               "git_pr_commit_push"],
+        },
+        {
+            "name": "bug_triage",
+            "summary": "File -> triage -> then one of: escalate to FR, "
+                       "fix + close, or close as wontfix",
+            "steps": [
+                {"do": "File the bug (or promote a dogfood observation)",
+                 "skills": ["file_bug", "triage_dogfood"]},
+                {"do": "Inspect + triage severity/status",
+                 "skills": ["list_bugs", "get_bug", "triage_bug"]},
+                {"do": "Option A: escalate to an FR when it needs feature "
+                       "work (triage_bug escalate_to_fr=true)",
+                 "skills": ["triage_bug", "link_bug_fr", "promote_fr"]},
+                {"do": "Option B: fix via feature_cycle, record the PR, "
+                       "close as fixed once merged",
+                 "skills": ["link_bug_pr", "close_bug"]},
+                {"do": "Option C: close as wontfix (no PR)",
+                 "skills": ["close_bug"]},
+            ],
+            "related_skills": ["dogfood_triage_queue", "log_dogfood",
+                               "update_bug_status"],
+        },
+    ]
+
+
 class DeveloperAgent(BaseAgent):
     agent_type = "developer"
     module_name = "developer.agent"
@@ -175,6 +259,24 @@ class DeveloperAgent(BaseAgent):
         ],
         guide_skill="developer_guide",
     )
+
+    @handler("welcome")
+    async def handle_welcome(self, args: dict) -> dict:
+        """BaseAgent welcome plus developer's ``workflow_guides``
+        (fr_khonliang-developer_fa644d9c).
+
+        Guides ride along at ``brief`` and ``full``; ``compact`` stays
+        identity-only and error responses pass through untouched.
+        Overriding here (not ``_compose_welcome``) means the welcome
+        auto-published at ``start()`` carries the guides too.
+        """
+        out = await super().handle_welcome(args)
+        if "error" in out:
+            return out
+        detail = str(args.get("detail") or "brief").strip().lower()
+        if detail != "compact":
+            out["workflow_guides"] = workflow_guides()
+        return out
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)

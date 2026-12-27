@@ -44,6 +44,43 @@ def test_handler_skill_consistency(harness):
     )
 
 
+@pytest.mark.asyncio
+async def test_welcome_includes_workflow_guides(harness):
+    """fr_khonliang-developer_fa644d9c: welcome carries feature_cycle +
+    bug_triage guides at brief/full, omits them at compact, and every
+    referenced skill exists in developer's registry."""
+    brief = await harness.call("welcome", {})
+    guide_list = brief["workflow_guides"]
+    names = [g["name"] for g in guide_list]
+    assert len(names) == len(set(names))
+    assert {"feature_cycle", "bug_triage"} <= set(names)
+    for guide in guide_list:
+        assert guide["summary"]
+        assert guide["steps"]
+        assert all(s["do"] and s["skills"] for s in guide["steps"])
+
+    full = await harness.call("welcome", {"detail": "full"})
+    assert full["workflow_guides"] == brief["workflow_guides"]
+
+    compact = await harness.call("welcome", {"detail": "compact"})
+    assert "workflow_guides" not in compact
+
+    bad = await harness.call("welcome", {"detail": "bogus"})
+    assert set(bad) == {"error"}
+
+    registry = harness.all_skill_names
+    referenced = {
+        name
+        for guide in guide_list
+        for name in [
+            *guide.get("related_skills", []),
+            *(n for step in guide["steps"] for n in step["skills"]),
+        ]
+    }
+    assert referenced
+    assert referenced <= registry, sorted(referenced - registry)
+
+
 def test_read_spec_skill(harness):
     harness.assert_skill_exists("read_spec", description="spec file")
 
