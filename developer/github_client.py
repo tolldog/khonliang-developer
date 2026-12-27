@@ -20,6 +20,7 @@ consumers land — avoids guessing which shapes they want.
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import re
@@ -828,6 +829,65 @@ class GithubClient:
             return ""
         login = getattr(resp.parsed_data, "login", None)
         return str(login) if login else ""
+
+    # -- repository creation (writes; fr_khonliang-developer_e1666c62) --
+
+    async def create_repo(
+        self,
+        owner: str,
+        name: str,
+        *,
+        description: str,
+        visibility: str,
+        allow_squash_merge: bool,
+        allow_merge_commit: bool,
+        allow_rebase_merge: bool,
+    ) -> dict:
+        """Create an empty repo for the authenticated user or an organization."""
+        context = f"create_repo({owner}/{name})"
+        data = {
+            "name": name,
+            "description": description,
+            "auto_init": False,
+            "allow_squash_merge": allow_squash_merge,
+            "allow_merge_commit": allow_merge_commit,
+            "allow_rebase_merge": allow_rebase_merge,
+        }
+        try:
+            login = await self.get_authenticated_user_login()
+            repos = self._client().rest.repos
+            if owner.casefold() == login.casefold():
+                if visibility == "internal":
+                    raise ValueError("internal visibility is only supported for organizations")
+                data["private"] = visibility == "private"
+                resp = await repos.async_create_for_authenticated_user(data=data)
+            else:
+                data["visibility"] = visibility
+                resp = await repos.async_create_in_org(org=owner, data=data)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            raise classify_github_error(e, context) from e
+        return self._json_object(resp, context)
+
+    async def put_file(self, repo: str, path: str, content: str, *, message: str, branch: str) -> dict:
+        """Create a UTF-8 file. No blob SHA is sent, so this cannot overwrite one."""
+        owner, name = self._split_repo(repo)
+        context = f"put_file({repo}, {path})"
+        try:
+            resp = await self._client().rest.repos.async_create_or_update_file_contents(
+                owner=owner, repo=name, path=path,
+                data={
+                    "message": message,
+                    "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+                    "branch": branch,
+                },
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            raise classify_github_error(e, context) from e
+        return self._json_object(resp, context)
 
     # -- repository settings (read-only; fr_khonliang-developer_e1666c62) --
 
