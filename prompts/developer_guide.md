@@ -139,7 +139,8 @@ Git skills, `review_staged_diff`, and session checkpoints require `cwd` inside
 a registered source repo or a verified linked worktree under the host
 workspace root; other locations return `cwd_not_allowed`. Git invoked from
 a host worktree disables hooks, filesystem monitors, configured filter
-drivers, and system/global Git config.
+drivers, and system Git config. Global credential helpers and URL rewrites
+remain available.
 `git_commit` requires `allow_main=true` on main or master.
 
 ### Command tiers
@@ -163,7 +164,7 @@ Use `workspace_run(workspace, check="venv_setup")` to prepare a fresh
 worktree before running `pytest`. This systemd-only check creates `.venv`
 and installs the project in editable mode with the `test` extra. It needs
 outbound network access in the runner catalog. To use another extra, pass
-`extra_args=["name"]` with a name matching `[a-z0-9_-]+`.
+`extra_args=["name"]` with a name matching `[a-z0-9][a-z0-9_-]*`.
 
 For other tier 1 checks, pytest accepts relative paths or node IDs, `-x`,
 and `-k <expression>`; act accepts `-j <job>`. `run_tests` applies the same pytest argument schema

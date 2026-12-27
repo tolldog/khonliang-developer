@@ -399,8 +399,36 @@ async def test_git_status_refuses_workspace_pointing_at_unregistered_gitdir(harn
     assert await harness.call("git_status", {"cwd": str(root)}) == {"error": "cwd_not_allowed"}
 
 
+@pytest.fixture
+def isolated_git_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+
+
 @pytest.mark.asyncio
-async def test_workspace_git_ignores_configured_content_filters(harness_factory, local_repos):
+async def test_workspace_git_keeps_global_remote_rewrite(harness_factory, local_repos, isolated_git_home):
+    source, remote = local_repos
+    alias = "file:///nonexistent-workspace-origin.git"
+    git(source, "config", "--global", f"url.{remote.as_uri()}.insteadOf", alias)
+    git(source, "remote", "set-url", "origin", alias)
+    git(source, "update-ref", "-d", "refs/remotes/origin/main")
+
+    harness = await harness_factory()
+    entry = await create(harness)
+    assert entry["head"] == git(remote, "rev-parse", "refs/heads/main")
+    (Path(entry["path"]) / "b.txt").write_text("workspace commit\n")
+    result = await harness.call("git_pr_commit_push", {
+        "cwd": entry["path"], "branch": entry["branch"], "message": "Push through global rewrite",
+        "paths": "b.txt", "set_upstream": True,
+    })
+    assert git(remote, "rev-parse", f"refs/heads/{entry['branch']}") == result["commit"]["sha"]
+
+
+@pytest.mark.asyncio
+async def test_workspace_git_ignores_configured_content_filters(harness_factory, local_repos, isolated_git_home):
     source, _ = local_repos
     (source / ".gitattributes").write_text("a.txt filter=case\n")
     git(source, "add", ".gitattributes")
@@ -410,8 +438,8 @@ async def test_workspace_git_ignores_configured_content_filters(harness_factory,
     (source / "a.txt").write_text("target\n")
     git(source, "commit", "-am", "Alternate branch content")
     git(source, "switch", "main")
-    for action in ("clean", "smudge"):
-        git(source, "config", f"filter.case.{action}", "tr a-z A-Z")
+    git(source, "config", "--global", "filter.case.clean", "tr a-z A-Z")
+    git(source, "config", "filter.case.smudge", "tr a-z A-Z")
     git(source, "config", "filter.case.required", "true")
 
     harness = await harness_factory()

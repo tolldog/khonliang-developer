@@ -35,7 +35,7 @@ _REPO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _ACT_JOB = re.compile(r"[a-zA-Z0-9_-]+")
 _GIT_REV = re.compile(r"(?:[0-9a-f]{7,40}|HEAD~[0-9]{1,9})")
 _GIT_COMMANDS = {"git_status", "git_diff", "git_log", "git_show"}
-_VENV_EXTRA = re.compile(r"[a-z0-9_-]+")
+_VENV_EXTRA = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _SANDBOX_REPLY_LIMIT = 256 * 1024
 _LOCAL_WARNING_LOCK = Lock()
 _warned_local = False
@@ -628,7 +628,7 @@ def check_args(root: Path, check: str, args: list[str]) -> list[str]:
     if check == "venv_setup":
         if len(args) == 1 and _VENV_EXTRA.fullmatch(args[0]):
             return args
-        raise WorkspaceError("venv_setup accepts one optional extras name matching [a-z0-9_-]+")
+        raise WorkspaceError("venv_setup accepts one optional extras name matching [a-z0-9][a-z0-9_-]*")
     if check != "pytest":
         raise WorkspaceError(f"extra_args not allowed for {check!r}" + (" (except -j <job>)" if check == "act" else ""))
     checked = []

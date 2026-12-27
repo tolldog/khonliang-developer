@@ -175,11 +175,12 @@ _STAGE_CLI_FLAG_TOKENS: frozenset[str] = frozenset({
 def workspace_git_config(
     executable: str, root: Path, gitdir: Path,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Disable hooks, global config, and drivers selectable by .gitattributes."""
-    env = {
-        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0",
-    }
+    """Disable hooks and attribute-selected drivers while retaining operator Git config."""
+    # Discover filters using the same global config that workspace commands
+    # use for credentials and URL rewriting.
+    env = {key: os.environ[key] for key in ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL")
+           if key in os.environ}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_PAGER="cat", GIT_TERMINAL_PROMPT="0")
     config = {
         "safe.directory": str(root), "safe.bareRepository": "explicit",
         "core.hooksPath": os.devnull, "core.fsmonitor": "false",
