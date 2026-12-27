@@ -74,8 +74,8 @@ def _default_workspace_commands(
         "git_diff": (git, "diff"),
         "git_log": (git, "log", "--oneline"),
         "git_show": (git, "show"),
-        "ruff_check": (ruff, "check", "--isolated", "--no-cache"),
-        "ruff_format_check": (ruff, "format", "--check", "--isolated", "--no-cache"),
+        "ruff_check": (ruff, "check", "--no-cache"),
+        "ruff_format_check": (ruff, "format", "--check", "--no-cache"),
         "compileall": (python, "-I", "-m", "compileall", "-q"),
     }
 
