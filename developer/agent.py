@@ -123,10 +123,10 @@ def workflow_guides() -> list[dict[str, Any]]:
     (fr_khonliang-developer_fa644d9c).
 
     Every ``skills`` / ``related_skills`` entry must name a skill in
-    developer's own registry (enforced by a unit test). ``notes`` cite
-    feedback memory entries by name only, so the welcome stays terse;
-    callers look up the named entry for depth. Built fresh per call so
-    a caller mutating the payload cannot leak into later responses.
+    developer's own registry (enforced by a unit test). ``notes`` add
+    pointers to repository docs or code and describe relevant skill behavior.
+    Built fresh per call so a caller mutating the payload cannot leak into
+    later responses.
     """
     return [
         {
@@ -146,7 +146,8 @@ def workflow_guides() -> list[dict[str, Any]]:
                 {"do": "Stage explicit paths, then pre-push review of the "
                        "staged diff (gate on zero concerns)",
                  "skills": ["git_stage", "review_staged_diff"],
-                 "notes": "See feedback_prepush_review_raw_diff"},
+                 "notes": "review_staged_diff sends the raw git diff --cached "
+                          "output to reviewer.review_diff."},
                 {"do": "Commit the reviewed staged diff with an "
                        "Agent-Reviewed-by trailer; push",
                  "skills": ["git_commit", "git_push"]},
@@ -159,16 +160,18 @@ def workflow_guides() -> list[dict[str, Any]]:
                        "request one first",
                  "skills": ["request_copilot_review", "watch_pr_fleet",
                             "pr_fleet_status"],
-                 "notes": "See feedback_pr_review_events_via_bus"},
+                 "notes": "watch_pr_fleet publishes pr.* bus events on "
+                          "transitions; pr_fleet_status gives a snapshot."},
                 {"do": "Read review -> fix immediately -> stage + re-review "
                        "-> commit + push -> re-request",
                  "skills": ["git_stage", "review_staged_diff", "git_commit",
                             "git_push", "request_copilot_review"],
-                 "notes": "See feedback_review_then_fix_immediately + "
-                          "feedback_pr_iteration_cadence"},
+                 "notes": "See 'Review a PR' in specs/bus-mcp/use-cases.md "
+                          "for the fix, push, and re-review cycle."},
                 {"do": "Iterate until saturation, then merge",
                  "skills": ["pr_ready", "merge_pr"],
-                 "notes": "See feedback_copilot_review_saturation"},
+                 "notes": "See detect_saturation in developer/pr_review_rounds.py "
+                          "for clean, no-review, and open-findings criteria."},
             ],
             "related_skills": ["review_milestone_scope", "audit_repo_hygiene",
                                "prepare_development_handoff",
