@@ -71,6 +71,20 @@ def test_workspace_config_defaults(temp_config_file):
     assert config.workspace_check_timeout_s == 900
 
 
+def test_default_ruff_ignores_relative_and_workspace_path_entries(temp_config_file, tmp_path, monkeypatch):
+    workspace = tmp_path / "workspaces"
+    outside = tmp_path / "bin"
+    for directory in (workspace / "bin", outside):
+        directory.mkdir(parents=True)
+        executable = directory / "ruff"
+        executable.write_text("#!/bin/sh\n")
+        executable.chmod(0o755)
+    monkeypatch.setenv("PATH", f".:{workspace / 'bin'}:{outside}")
+    config = Config.load(temp_config_file({"host_workspace_root": str(workspace)}))
+    assert config.workspace_commands["ruff_check"][0] == str(outside / "ruff")
+    assert config.workspace_commands["ruff_format_check"][0] == str(outside / "ruff")
+
+
 def test_legacy_workspace_catalog_selects_none_only_without_socket(temp_config_file):
     overrides = {"workspace_checks": {"pytest": ["pytest", "-q"]}}
     assert Config.load(temp_config_file(overrides)).check_backend == "none"

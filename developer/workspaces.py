@@ -35,6 +35,7 @@ _REPO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _ACT_JOB = re.compile(r"[a-zA-Z0-9_-]+")
 _GIT_REV = re.compile(r"(?:[0-9a-f]{7,40}|HEAD~[0-9]{1,9})")
 _GIT_COMMANDS = {"git_status", "git_diff", "git_log", "git_show"}
+_WORKSPACE_ORIGIN = "khonliang-workspace-origin"
 _VENV_EXTRA = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _SANDBOX_REPLY_LIMIT = 256 * 1024
 _LOCAL_WARNING_LOCK = Lock()
@@ -380,10 +381,13 @@ class Workspaces:
         else:
             _git(source, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
             _git(source, "worktree", "add", "--no-track", "-b", branch, "--", str(path), base_ref)
-        _linked_gitdir(path, source)
+        gitdir = _linked_gitdir(path, source)
+        head = (_git(path, "rev-parse", "HEAD") or "").strip()
+        if not exists:
+            _write_text(gitdir / _WORKSPACE_ORIGIN, f"{local_ref}\n{head}\n".encode())
         return {
             "workspace": path.relative_to(root).as_posix(), "path": str(path),
-            "branch": branch, "head": (_git(path, "rev-parse", "HEAD") or "").strip(),
+            "branch": branch, "head": head,
         }
 
     def list(self, repo: str | None = None) -> dict:
@@ -396,13 +400,37 @@ class Workspaces:
                    for entry in self._entries(root, registered)]
         return {"workspaces": sorted(entries, key=lambda entry: entry["workspace"])}
 
-    def remove(self, workspace: str, force: bool = False) -> dict:
+    def remove(self, workspace: str, force: bool = False, delete_branch: bool = True) -> dict:
         repo, path = self._find(workspace)
         if not force and _git(path, "status", "--porcelain", "--untracked-files=all"):
             raise WorkspaceError("workspace is dirty; use force=true to remove it")
+        source = Path(repo.repo_path).resolve()
+        branch_ref = (_git(path, "symbolic-ref", "--quiet", "HEAD", optional=True) or "").strip()
+        head = ""
+        unchanged = False
+        if branch_ref and delete_branch:
+            head = (_git(path, "rev-parse", "HEAD") or "").strip()
+            origin = _gitdir(path) / _WORKSPACE_ORIGIN
+            unchanged = origin.is_file() and _read_text(origin) == f"{branch_ref}\n{head}\n"
+
         flags = ["--force"] if force else []
-        _git(Path(repo.repo_path).resolve(), "worktree", "remove", *flags, "--", str(path))
-        return {"workspace": workspace, "removed": True}
+        _git(source, "worktree", "remove", *flags, "--", str(path))
+        result = {
+            "workspace": workspace, "removed": True,
+            "branch": branch_ref.removeprefix("refs/heads/") or None, "branch_deleted": False,
+        }
+        if not branch_ref:
+            return {**result, "branch_kept_reason": "detached HEAD"}
+        if not delete_branch:
+            return {**result, "branch_kept_reason": "delete_branch=false"}
+
+        try:
+            reason = _delete_workspace_branch(source, repo.default_branch, branch_ref, head, unchanged)
+        except (OSError, WorkspaceError, GitGuardError) as exc:
+            reason = f"branch cleanup failed: {exc}"
+        if reason is not None:
+            return {**result, "branch_kept_reason": reason}
+        return {**result, "branch_deleted": True}
 
     def read(self, workspace: str, path: str, start_line: int = 1, end_line: int | None = None) -> dict:
         if start_line < 1 or (end_line is not None and end_line < start_line):
@@ -499,9 +527,22 @@ class Workspaces:
         command, env = await asyncio.to_thread(self._prepare_check, root, check, extra)
         return await _capture_command(root, command, env, timeout)
 
+    def command_list(self) -> dict:
+        enabled = self.config.workspace_commands_enabled
+        unavailable = dict(self.config.unavailable_workspace_commands)
+        if not enabled:
+            unavailable.update(dict.fromkeys(self.config.workspace_commands, "tier 0 workspace commands are disabled"))
+        return {
+            "enabled": enabled,
+            "available": sorted(self.config.workspace_commands) if enabled else [],
+            "unavailable": unavailable,
+        }
+
     async def command(self, workspace: str, command: str, args: list[str] | None = None) -> dict:
         if not self.config.workspace_commands_enabled:
             raise WorkspaceError("tier 0 workspace commands are disabled")
+        if error := self.config.unavailable_workspace_commands.get(command):
+            raise WorkspaceError(error)
         configured = self.config.workspace_commands.get(command)
         if configured is None:
             raise WorkspaceError(f"workspace command {command!r} is not allowlisted")
@@ -526,6 +567,36 @@ class Workspaces:
                         "-e", str(root), *extra]
                 return await _capture_command(root, argv, env, timeout)
         return await _capture_command(root, [executable, *configured[1:], *extra], env, timeout)
+
+
+def _delete_workspace_branch(source: Path, default_branch: str, branch_ref: str, head: str,
+                             unchanged: bool) -> str | None:
+    default_ref = f"refs/heads/{default_branch}"
+    if branch_ref == default_ref:
+        return "branch is the registered default branch"
+    metadata = _git(source, "for-each-ref", "--format=%(objectname)%00%(upstream)%00%(worktreepath)", branch_ref)
+    if not metadata:
+        return "branch no longer exists"
+    current_head, upstream, worktree = metadata.rstrip("\n").split("\0", 2)
+    if current_head != head:
+        return "branch changed during removal"
+    if upstream:
+        return "branch has an upstream"
+    if worktree:
+        return "branch is checked out in another worktree"
+    if not unchanged:
+        merged = False
+        for base_ref in (default_ref, f"refs/remotes/origin/{default_branch}"):
+            if _git(source, "show-ref", "--verify", "--quiet", base_ref, optional=True) is None:
+                continue
+            if _git(source, "merge-base", "--is-ancestor", head, base_ref, optional=True) is not None:
+                merged = True
+                break
+        if not merged:
+            return f"branch is not fully merged into {default_branch!r}"
+    # Compare-and-delete: a concurrent commit must not be discarded.
+    _git(source, "update-ref", "-d", branch_ref, head)
+    return None
 
 
 async def _capture_command(root: Path, command: list[str], env: dict[str, str], timeout_s: float) -> dict:

@@ -46,11 +46,12 @@ def _default_workspace_checks() -> dict[str, tuple[str, ...]]:
 def _default_workspace_commands(root: Path | None = None) -> dict[str, tuple[str, ...]]:
     root = root if root is not None else _default_host_workspace_root()
     ruff = "/usr/bin/ruff"
-    for directory in os.get_exec_path():
-        if not Path(directory).is_absolute():
+    for directory in (*os.get_exec_path(), "/usr/local/bin", "/usr/bin"):
+        path = Path(directory)
+        if not path.is_absolute() or path.is_relative_to(root) or path.resolve().is_relative_to(root):
             continue
         candidate = shutil.which("ruff", path=directory)
-        if candidate and not Path(candidate).resolve().is_relative_to(root):
+        if candidate and not Path(candidate).is_relative_to(root) and not Path(candidate).resolve().is_relative_to(root):
             ruff = candidate
             break
     return {
@@ -142,6 +143,7 @@ class Config:
     workspace_checks: dict[str, tuple[str, ...]] = field(default_factory=_default_workspace_checks)
     workspace_check_timeout_s: int = DEFAULT_WORKSPACE_CHECK_TIMEOUT_S
     workspace_commands: dict[str, tuple[str, ...]] = field(default_factory=_default_workspace_commands)
+    unavailable_workspace_commands: dict[str, str] = field(default_factory=dict)
     workspace_commands_enabled: bool = True
     workspace_checks_enabled: bool = True
     sandbox_socket: Path | None = None
@@ -202,6 +204,16 @@ class Config:
             if "workspace_commands" in data else _default_workspace_commands(host_workspace_root)
         )
         workspace_commands_enabled = _parse_enabled(data, "workspace_commands_enabled")
+        unavailable_workspace_commands = {}
+        for name, argv in tuple(workspace_commands.items()):
+            executable = shutil.which(argv[0])
+            if executable is not None and not Path(executable).resolve().is_relative_to(host_workspace_root):
+                workspace_commands[name] = (executable, *argv[1:])
+                continue
+            error = f"command {name!r} unavailable: {argv[0]} not found"
+            logger.warning("%s", error)
+            unavailable_workspace_commands[name] = error
+            del workspace_commands[name]
         workspace_checks_enabled = _parse_enabled(data, "workspace_checks_enabled")
         sandbox_socket = data.get("sandbox_socket")
         if sandbox_socket is not None and (
@@ -269,6 +281,7 @@ class Config:
             workspace_checks=workspace_checks,
             workspace_check_timeout_s=workspace_check_timeout_s,
             workspace_commands=workspace_commands,
+            unavailable_workspace_commands=unavailable_workspace_commands,
             workspace_commands_enabled=workspace_commands_enabled,
             workspace_checks_enabled=workspace_checks_enabled,
             sandbox_socket=Path(sandbox_socket) if sandbox_socket is not None else None,

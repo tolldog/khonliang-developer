@@ -109,11 +109,61 @@ async def test_workspace_lifecycle(harness_factory, local_repos, tmp_path):
     assert "dirty" in rejected["error"]
     assert (path / "a.txt").read_text() == "dirty\n"
     assert await harness.call("workspace_remove", {"workspace": workspace, "force": True}) == {
-        "workspace": workspace, "removed": True,
+        "workspace": workspace, "removed": True, "branch": entry["branch"],
+        "branch_deleted": False, "branch_kept_reason": "branch has an upstream",
     }
     assert not path.exists()
     assert await harness.call("workspace_list", {}) == {"workspaces": []}
     assert await create(harness) == entry
+
+
+@pytest.mark.asyncio
+async def test_workspace_remove_deletes_unchanged_branch_from_alternate_base(harness_factory, local_repos):
+    source, _ = local_repos
+    git(source, "switch", "-c", "alternate")
+    (source / "a.txt").write_text("alternate base\n")
+    git(source, "commit", "-am", "Alternate base")
+    git(source, "push", "-u", "origin", "alternate")
+    git(source, "switch", "main")
+
+    harness = await harness_factory()
+    entry = await create(harness, base="alternate")
+    assert (await harness.call("workspace_remove", {"workspace": entry["workspace"]}))["branch_deleted"]
+    assert await create(harness, base="alternate") == entry
+
+
+@pytest.mark.asyncio
+async def test_workspace_remove_preserves_unmerged_commits_and_respects_opt_out(harness_factory, local_repos):
+    source, _ = local_repos
+    harness = await harness_factory()
+
+    kept = await create(harness, branch="feat/opt-out")
+    result = await harness.call("workspace_remove", {"workspace": kept["workspace"], "delete_branch": False})
+    assert result["branch_kept_reason"] == "delete_branch=false"
+    assert git(source, "rev-parse", "feat/opt-out") == kept["head"]
+
+    entry = await create(harness)
+    path = Path(entry["path"])
+    (path / "a.txt").write_text("not merged\n")
+    git(path, "commit", "-am", "Unmerged branch change")
+    head = git(path, "rev-parse", "HEAD")
+    result = await harness.call("workspace_remove", {"workspace": entry["workspace"], "force": True})
+    assert result["removed"] and not result["branch_deleted"]
+    assert "not fully merged" in result["branch_kept_reason"]
+    assert git(source, "rev-parse", entry["branch"]) == head
+
+
+@pytest.mark.asyncio
+async def test_workspace_remove_deletes_branch_with_merged_commits(harness_factory, local_repos):
+    source, _ = local_repos
+    harness = await harness_factory()
+    entry = await create(harness)
+    path = Path(entry["path"])
+    (path / "a.txt").write_text("merged branch change\n")
+    git(path, "commit", "-am", "Mergeable branch change")
+    git(source, "merge", "--ff-only", entry["branch"])
+    assert (await harness.call("workspace_remove", {"workspace": entry["workspace"]}))["branch_deleted"]
+    assert not git(source, "branch", "--list", entry["branch"])
 
 
 @pytest.mark.asyncio
@@ -345,6 +395,25 @@ async def test_tier_zero_rejects_non_schema_args(harness_factory, tmp_path):
             "workspace": entry["workspace"], "command": command, "args": args,
         })
         assert "error" in result, (command, args, result)
+
+
+@pytest.mark.asyncio
+async def test_missing_tier_zero_executable_is_listed_and_warned_once(harness_factory, tmp_path, caplog):
+    missing = tmp_path / "missing" / "ruff"
+    harness = await harness_factory(workspace_commands={
+        "ruff_check": [str(missing), "check"], "echo": [sys.executable, "-c", "print('ok')"],
+    })
+    error = f"command 'ruff_check' unavailable: {missing} not found"
+    catalog = await harness.call("workspace_command_list", {})
+    assert catalog["available"] == ["echo"]
+    assert catalog["unavailable"] == {"ruff_check": error}
+    entry = await create(harness)
+    for _ in range(2):
+        result = await harness.call("workspace_command", {
+            "workspace": entry["workspace"], "command": "ruff_check",
+        })
+        assert result == {"error": error}
+    assert sum(record.message == error for record in caplog.records) == 1
 
 
 @pytest.mark.asyncio

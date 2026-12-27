@@ -133,7 +133,11 @@ summary and a reference.
 4. Pass the absolute workspace path as `cwd` to `git_pr_commit_push`, then
    call `maybe_update_pr` from the clean worktree. Set `set_upstream=true` on
    the first push. Use `workspace_status` and `workspace_remove` to inspect
-   and clean up the worktree.
+   and clean up the worktree. By default `workspace_remove` also deletes its
+   local branch if it has no upstream and either still points at the commit
+   from workspace creation or is fully merged into the registered default
+   branch. Pass `delete_branch=false` to keep it. The result reports whether
+   the branch was deleted or why it was kept.
 
 Git skills, `review_staged_diff`, and session checkpoints require `cwd` inside
 a registered source repo or a verified linked worktree under the host
@@ -152,7 +156,9 @@ remain available.
 | 1 / `none` | Explicit compatibility mode, without a runner socket | Minimal environment and timeout only. Repository code still has the agent account's filesystem and network access. Use only with trusted callers and repositories. |
 | 2 / gateway | Everything not in tiers 0 or 1 | Submit a gateway `shell_exec` plan for approval. Approved commands run as the operator account without the tier 1 sandbox. |
 
-`workspace_command(workspace, command, args=[])` accepts:
+Use `workspace_command_list()` to see configured commands, including commands
+unavailable because their executable was missing when the config loaded.
+The default `workspace_command(workspace, command, args=[])` catalog accepts:
 
 - `git_status`, `ruff_format_check`: no arguments.
 - `git_diff`: no arguments, `["--stat"]`, `["--cached"]`, or one relative path.

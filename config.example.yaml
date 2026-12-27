@@ -29,6 +29,8 @@ host_workspace_root: /opt/khonliang/workspaces
 workspace_commands_enabled: true
 # Defaults use /usr/bin/git and /usr/bin/python3 and resolve Ruff at config
 # load. Explicit catalogs must use absolute executables outside workspaces.
+# Commands with missing executables are logged and shown as unavailable by
+# workspace_command_list. Reload the developer config after installation.
 # workspace_commands:
 #   git_status: ["/usr/bin/git", "status", "--short", "--branch"]
 #   git_diff: ["/usr/bin/git", "diff"]
