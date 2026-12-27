@@ -12,7 +12,6 @@ for researcher evidence/context calls; FR ownership lives in developer.
 from __future__ import annotations
 
 import logging
-import os
 import re
 import shutil
 from dataclasses import dataclass, field
@@ -30,6 +29,7 @@ class ConfigError(ValueError):
 
 
 DEFAULT_WORKSPACE_CHECK_TIMEOUT_S = 900
+DEFAULT_TRUSTED_EXEC_DIRS = (Path("/usr/local/bin"), Path("/usr/bin"), Path("/bin"))
 
 
 def _default_host_workspace_root() -> Path:
@@ -43,25 +43,40 @@ def _default_workspace_checks() -> dict[str, tuple[str, ...]]:
     }
 
 
-def _default_workspace_commands(root: Path | None = None) -> dict[str, tuple[str, ...]]:
+def trusted_executable(executable: Path, directories: tuple[Path, ...], workspace_root: Path) -> bool:
+    if not executable.is_absolute() or executable.is_relative_to(workspace_root):
+        return False
+    try:
+        resolved = executable.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return not resolved.is_relative_to(workspace_root) and any(
+        resolved.is_relative_to(directory) for directory in directories
+    )
+
+
+def _default_workspace_commands(
+    root: Path | None = None, directories: tuple[Path, ...] = DEFAULT_TRUSTED_EXEC_DIRS,
+) -> dict[str, tuple[str, ...]]:
     root = root if root is not None else _default_host_workspace_root()
-    ruff = "/usr/bin/ruff"
-    for directory in (*os.get_exec_path(), "/usr/local/bin", "/usr/bin"):
-        path = Path(directory)
-        if not path.is_absolute() or path.is_relative_to(root) or path.resolve().is_relative_to(root):
-            continue
-        candidate = shutil.which("ruff", path=directory)
-        if candidate and not Path(candidate).is_relative_to(root) and not Path(candidate).resolve().is_relative_to(root):
-            ruff = candidate
-            break
+
+    def lookup(name: str) -> str:
+        for directory in directories:
+            candidate = shutil.which(name, path=str(directory))
+            if candidate and trusted_executable(Path(candidate), directories, root):
+                return candidate
+        fallback = Path("/usr/bin") if Path("/usr/bin") in directories else directories[0]
+        return str(fallback / name)
+
+    git, ruff, python = lookup("git"), lookup("ruff"), lookup("python3")
     return {
-        "git_status": ("/usr/bin/git", "status", "--short", "--branch"),
-        "git_diff": ("/usr/bin/git", "diff"),
-        "git_log": ("/usr/bin/git", "log", "--oneline"),
-        "git_show": ("/usr/bin/git", "show"),
+        "git_status": (git, "status", "--short", "--branch"),
+        "git_diff": (git, "diff"),
+        "git_log": (git, "log", "--oneline"),
+        "git_show": (git, "show"),
         "ruff_check": (ruff, "check", "--isolated", "--no-cache"),
         "ruff_format_check": (ruff, "format", "--check", "--isolated", "--no-cache"),
-        "compileall": ("/usr/bin/python3", "-I", "-m", "compileall", "-q"),
+        "compileall": (python, "-I", "-m", "compileall", "-q"),
     }
 
 
@@ -125,8 +140,8 @@ class Config:
 
     Construct via :meth:`Config.load`. All path fields are absolute after
     loading. Relative paths are resolved against the config-file's directory
-    except for ``host_workspace_root`` and ``sandbox_socket``, which must
-    be absolute when specified.
+    except for ``host_workspace_root``, ``sandbox_socket``, and
+    ``trusted_exec_dirs``, which must be absolute when specified.
     """
 
     config_path: Path
@@ -143,6 +158,7 @@ class Config:
     workspace_checks: dict[str, tuple[str, ...]] = field(default_factory=_default_workspace_checks)
     workspace_check_timeout_s: int = DEFAULT_WORKSPACE_CHECK_TIMEOUT_S
     workspace_commands: dict[str, tuple[str, ...]] = field(default_factory=_default_workspace_commands)
+    trusted_exec_dirs: tuple[Path, ...] = DEFAULT_TRUSTED_EXEC_DIRS
     unavailable_workspace_commands: dict[str, str] = field(default_factory=dict)
     workspace_commands_enabled: bool = True
     workspace_checks_enabled: bool = True
@@ -199,18 +215,24 @@ class Config:
             _parse_workspace_catalog(data, "workspace_checks")
             if "workspace_checks" in data else _default_workspace_checks()
         )
+        trusted_exec_dirs = _parse_trusted_exec_dirs(data, host_workspace_root)
+        explicit_catalog = "workspace_commands" in data
         workspace_commands = (
-            _parse_workspace_catalog(data, "workspace_commands", trusted_root=host_workspace_root)
-            if "workspace_commands" in data else _default_workspace_commands(host_workspace_root)
+            _parse_workspace_catalog(data, "workspace_commands") if explicit_catalog
+            else _default_workspace_commands(host_workspace_root, trusted_exec_dirs)
         )
         workspace_commands_enabled = _parse_enabled(data, "workspace_commands_enabled")
         unavailable_workspace_commands = {}
         for name, argv in tuple(workspace_commands.items()):
-            executable = shutil.which(argv[0])
-            if executable is not None and not Path(executable).resolve().is_relative_to(host_workspace_root):
-                workspace_commands[name] = (executable, *argv[1:])
+            trusted = trusted_executable(Path(argv[0]), trusted_exec_dirs, host_workspace_root)
+            if not trusted and explicit_catalog:
+                raise ConfigError(
+                    f"workspace_commands[{name!r}] executable must be absolute and resolve under trusted_exec_dirs"
+                )
+            if trusted and shutil.which(argv[0]) is not None:
                 continue
-            error = f"command {name!r} unavailable: {argv[0]} not found"
+            detail = "not found" if trusted else "does not resolve under trusted_exec_dirs"
+            error = f"command {name!r} unavailable: {argv[0]} {detail}"
             logger.warning("%s", error)
             unavailable_workspace_commands[name] = error
             del workspace_commands[name]
@@ -281,6 +303,7 @@ class Config:
             workspace_checks=workspace_checks,
             workspace_check_timeout_s=workspace_check_timeout_s,
             workspace_commands=workspace_commands,
+            trusted_exec_dirs=trusted_exec_dirs,
             unavailable_workspace_commands=unavailable_workspace_commands,
             workspace_commands_enabled=workspace_commands_enabled,
             workspace_checks_enabled=workspace_checks_enabled,
@@ -319,8 +342,23 @@ def _parse_enabled(data: dict[str, Any], key: str) -> bool:
     return enabled
 
 
-def _parse_workspace_catalog(data: dict[str, Any], key: str, *,
-                             trusted_root: Path | None = None) -> dict[str, tuple[str, ...]]:
+def _parse_trusted_exec_dirs(data: dict[str, Any], workspace_root: Path) -> tuple[Path, ...]:
+    raw = data.get("trusted_exec_dirs", [str(path) for path in DEFAULT_TRUSTED_EXEC_DIRS])
+    if not isinstance(raw, list) or not raw or any(
+        not isinstance(path, str) or "\0" in path or not Path(path).is_absolute() for path in raw
+    ):
+        raise ConfigError("'trusted_exec_dirs' must be a non-empty list of absolute directories")
+    try:
+        directories = tuple(dict.fromkeys(Path(path).resolve() for path in raw))
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError("could not resolve 'trusted_exec_dirs'") from exc
+    if any(path == path.parent or path.is_relative_to(workspace_root) for path in directories):
+        raise ConfigError("'trusted_exec_dirs' cannot include the filesystem root or a workspace directory")
+    data["trusted_exec_dirs"] = [str(path) for path in directories]
+    return directories
+
+
+def _parse_workspace_catalog(data: dict[str, Any], key: str) -> dict[str, tuple[str, ...]]:
     block = data[key]
     if not isinstance(block, dict):
         raise ConfigError(f"{key!r} must map names to command argument lists")
@@ -333,10 +371,7 @@ def _parse_workspace_catalog(data: dict[str, Any], key: str, *,
         ):
             raise ConfigError(f"{key}[{name!r}] must be a non-empty list of strings")
         executable = Path(argv[0])
-        if trusted_root is not None:
-            if not executable.is_absolute() or executable.resolve().is_relative_to(trusted_root):
-                raise ConfigError(f"{key}[{name!r}] executable must be absolute and outside workspaces")
-        elif not (executable.is_absolute() or "/" not in argv[0]):
+        if not (executable.is_absolute() or "/" not in argv[0]):
             raise ConfigError(f"{key}[{name!r}] executable must be absolute or on PATH")
         checks[name] = tuple(argv)
     return checks

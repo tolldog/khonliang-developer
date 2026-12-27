@@ -400,9 +400,12 @@ async def test_tier_zero_rejects_non_schema_args(harness_factory, tmp_path):
 @pytest.mark.asyncio
 async def test_missing_tier_zero_executable_is_listed_and_warned_once(harness_factory, tmp_path, caplog):
     missing = tmp_path / "missing" / "ruff"
-    harness = await harness_factory(workspace_commands={
-        "ruff_check": [str(missing), "check"], "echo": [sys.executable, "-c", "print('ok')"],
-    })
+    harness = await harness_factory(
+        trusted_exec_dirs=[str(missing.parent), str(Path(sys.executable).resolve().parent)],
+        workspace_commands={
+            "ruff_check": [str(missing), "check"], "echo": [sys.executable, "-c", "print('ok')"],
+        },
+    )
     error = f"command 'ruff_check' unavailable: {missing} not found"
     catalog = await harness.call("workspace_command_list", {})
     assert catalog["available"] == ["echo"]
@@ -414,6 +417,28 @@ async def test_missing_tier_zero_executable_is_listed_and_warned_once(harness_fa
         })
         assert result == {"error": error}
     assert sum(record.message == error for record in caplog.records) == 1
+
+
+@pytest.mark.asyncio
+async def test_ruff_ignores_path_in_registered_source_repo(harness_factory, local_repos, tmp_path, monkeypatch):
+    source, _ = local_repos
+    venv = source / ".venv" / "bin"
+    trusted = tmp_path / "trusted"
+    for directory, label in ((venv, "source"), (trusted, "trusted")):
+        directory.mkdir(parents=True)
+        executable = directory / "ruff"
+        executable.write_text(f"#!/bin/sh\nprintf '{label}\\n'\n")
+        executable.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{venv}{os.pathsep}{trusted}{os.pathsep}{os.environ['PATH']}")
+    harness = await harness_factory(trusted_exec_dirs=[str(trusted)])
+    entry = await create(harness)
+    request = {"workspace": entry["workspace"], "command": "ruff_check"}
+    assert (await harness.call("workspace_command", request))["output_tail"] == "trusted\n"
+
+    executable = trusted / "ruff"
+    executable.unlink()
+    executable.symlink_to(venv / "ruff")
+    assert "does not resolve under trusted_exec_dirs" in (await harness.call("workspace_command", request))["error"]
 
 
 @pytest.mark.asyncio
@@ -434,7 +459,7 @@ async def test_tier_zero_git_hardening_and_literal_diff(harness_factory, monkeyp
     })
     assert result["exit_code"] == 0 and "+replacement" in result["output_tail"]
     (argv, env), = calls
-    assert argv[0] == "/usr/bin/git"
+    assert Path(argv[0]).is_absolute() and Path(argv[0]).name == "git"
     assert {key: env[key] for key in ("GIT_CONFIG_NOSYSTEM", "GIT_PAGER", "GIT_TERMINAL_PROMPT")} == {
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0",
     }

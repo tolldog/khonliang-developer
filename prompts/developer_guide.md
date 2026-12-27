@@ -290,9 +290,11 @@ Launch developer with an absolute config path:
 - `host_workspace_root` — absolute worktree directory, owned and writable by
   the developer agent user (default `~/.local/share/khonliang/workspaces`).
 - `workspace_commands` — operator-defined tier 0 argv catalog. Use absolute
-  paths to trusted executables outside workspaces that never execute
-  repository code. Defaults use `/usr/bin/git`, `/usr/bin/python3`, and
-  a Ruff executable found outside workspaces at config load.
+  executable paths that resolve under a trusted directory and never execute
+  repository code.
+- `trusted_exec_dirs` — absolute directories used to find default tier 0 tools
+  and validate all tier 0 executables. Defaults to `/usr/local/bin`, `/usr/bin`,
+  and `/bin`. Do not add repository directories or repository virtualenvs.
 - `workspace_commands_enabled` / `workspace_checks_enabled` — independently
   enable tier 0 and tier 1 (both enabled by default).
 - `check_backend` / `sandbox_socket` — select `systemd` with an absolute
@@ -310,9 +312,10 @@ Launch developer with an absolute config path:
 - `bus` — bus endpoint used by the native agent and researcher client.
 - `researcher_mcp` — compatibility connection block for direct MCP paths.
 
-Relative paths other than `host_workspace_root` and `sandbox_socket` are
-resolved against the config file directory. The pipeline refuses to start
-if stores point at a database other than developer's configured database.
+Relative paths other than `host_workspace_root`, `sandbox_socket`, and
+`trusted_exec_dirs` are resolved against the config file directory. The
+pipeline refuses to start if stores point at a database other than
+developer's configured database.
 
 ## Context Economy
 

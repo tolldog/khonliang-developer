@@ -4,8 +4,9 @@
 # The actual config.yaml is git-ignored because it contains absolute,
 # machine-specific paths. Only this example template is committed.
 #
-# Relative paths (except host_workspace_root and sandbox_socket) are resolved against this file's
-# directory at load time. Architectural isolation:
+# Relative paths (except host_workspace_root, sandbox_socket and
+# trusted_exec_dirs) are resolved against this file's directory at load time.
+# Architectural isolation:
 # `db_path` MUST point at developer's own SQLite file. The pipeline
 # refuses to start if any store opens a different DB.
 
@@ -27,8 +28,10 @@ host_workspace_root: /opt/khonliang/workspaces
 # Setting this map replaces the defaults. Only built-in names accept caller
 # arguments, and each has a fixed schema (see developer_guide).
 workspace_commands_enabled: true
-# Defaults use /usr/bin/git and /usr/bin/python3 and resolve Ruff at config
-# load. Explicit catalogs must use absolute executables outside workspaces.
+# Default tools are found only in these directories, not the agent's PATH.
+# Explicit executables must be absolute and resolve into one of these trusted
+# directories, outside workspaces. Do not add repo-local tool directories.
+# trusted_exec_dirs: ["/usr/local/bin", "/usr/bin", "/bin"]
 # Commands with missing executables are logged and shown as unavailable by
 # workspace_command_list. Reload the developer config after installation.
 # workspace_commands:

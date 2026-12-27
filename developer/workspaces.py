@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote
 from uuid import uuid4
 
+from developer.config import trusted_executable
 from developer.git_client import GitClient, GitGuardError, workspace_git_config
 
 if TYPE_CHECKING:
@@ -551,11 +552,12 @@ class Workspaces:
         root, gitdir = await asyncio.to_thread(self.check_workspace, workspace)
         family = Path(configured[0]).name
         extra = await asyncio.to_thread(_command_args, root, command, args or [])
-        env = _command_env()
         executable = configured[0]
-        if (not Path(executable).is_absolute()
-                or _resolve(Path(executable)).is_relative_to(self.config.host_workspace_root)):
-            raise WorkspaceError("tier 0 executable must be absolute and outside the host workspace root")
+        directories = self.config.trusted_exec_dirs
+        if not trusted_executable(Path(executable), directories, self.config.host_workspace_root):
+            raise WorkspaceError(f"command {command!r} unavailable: {executable} does not resolve under trusted_exec_dirs")
+        env = _command_env()
+        env["PATH"] = os.pathsep.join(str(path) for path in directories if _resolve(path) == path)
         timeout = self.config.workspace_check_timeout_s
         if family == "git" or command in _GIT_COMMANDS:
             argv = await asyncio.to_thread(_readonly_git, executable, root, gitdir, configured[1:], env)
