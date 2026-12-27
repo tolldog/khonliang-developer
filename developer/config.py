@@ -12,7 +12,9 @@ for researcher evidence/context calls; FR ownership lives in developer.
 from __future__ import annotations
 
 import logging
+import os
 import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,14 +29,38 @@ class ConfigError(ValueError):
     """Raised when the developer config file is structurally invalid."""
 
 
-DEFAULT_HOST_WORKSPACE_ROOT = Path("/opt/khonliang/workspaces")
 DEFAULT_WORKSPACE_CHECK_TIMEOUT_S = 900
+
+
+def _default_host_workspace_root() -> Path:
+    return Path.home() / ".local/share/khonliang/workspaces"
 
 
 def _default_workspace_checks() -> dict[str, tuple[str, ...]]:
     return {
         "pytest": ("{workspace_python}", "-m", "pytest", "-q"),
         "act": ("act-pretest", "-j", "test"),
+    }
+
+
+def _default_workspace_commands(root: Path | None = None) -> dict[str, tuple[str, ...]]:
+    root = root if root is not None else _default_host_workspace_root()
+    ruff = "/usr/bin/ruff"
+    for directory in os.get_exec_path():
+        if not Path(directory).is_absolute():
+            continue
+        candidate = shutil.which("ruff", path=directory)
+        if candidate and not Path(candidate).resolve().is_relative_to(root):
+            ruff = candidate
+            break
+    return {
+        "git_status": ("/usr/bin/git", "status", "--short", "--branch"),
+        "git_diff": ("/usr/bin/git", "diff"),
+        "git_log": ("/usr/bin/git", "log", "--oneline"),
+        "git_show": ("/usr/bin/git", "show"),
+        "ruff_check": (ruff, "check", "--isolated", "--no-cache"),
+        "ruff_format_check": (ruff, "format", "--check", "--isolated", "--no-cache"),
+        "compileall": ("/usr/bin/python3", "-I", "-m", "compileall", "-q"),
     }
 
 
@@ -98,7 +124,8 @@ class Config:
 
     Construct via :meth:`Config.load`. All path fields are absolute after
     loading. Relative paths are resolved against the config-file's directory
-    except for ``host_workspace_root``, which must be an absolute path.
+    except for ``host_workspace_root`` and ``sandbox_socket``, which must
+    be absolute when specified.
     """
 
     config_path: Path
@@ -111,9 +138,14 @@ class Config:
     bus: BusConfig
     researcher_mcp: ResearcherMCPConfig
     raw: dict[str, Any]  # original (resolved) dict — preserved for downstream consumers
-    host_workspace_root: Path = DEFAULT_HOST_WORKSPACE_ROOT
+    host_workspace_root: Path = field(default_factory=_default_host_workspace_root)
     workspace_checks: dict[str, tuple[str, ...]] = field(default_factory=_default_workspace_checks)
     workspace_check_timeout_s: int = DEFAULT_WORKSPACE_CHECK_TIMEOUT_S
+    workspace_commands: dict[str, tuple[str, ...]] = field(default_factory=_default_workspace_commands)
+    workspace_commands_enabled: bool = True
+    workspace_checks_enabled: bool = True
+    sandbox_socket: Path | None = None
+    check_backend: str | None = None
 
     @classmethod
     def load(cls, path: str | Path) -> "Config":
@@ -155,16 +187,37 @@ class Config:
             config_dir,
         )
         workspace_root = _resolve_path(data, "workspace_root", str(config_dir.parent), config_dir)
-        raw_host_root = data.get("host_workspace_root", str(DEFAULT_HOST_WORKSPACE_ROOT))
+        raw_host_root = data.get("host_workspace_root", str(_default_host_workspace_root()))
         if (not isinstance(raw_host_root, str) or "\0" in raw_host_root
                 or not Path(raw_host_root).is_absolute()):
             raise ConfigError("'host_workspace_root' must be an absolute path")
         host_workspace_root = Path(raw_host_root).resolve()
         data["host_workspace_root"] = str(host_workspace_root)
         workspace_checks = (
-            _parse_workspace_checks(data["workspace_checks"])
+            _parse_workspace_catalog(data, "workspace_checks")
             if "workspace_checks" in data else _default_workspace_checks()
         )
+        workspace_commands = (
+            _parse_workspace_catalog(data, "workspace_commands", trusted_root=host_workspace_root)
+            if "workspace_commands" in data else _default_workspace_commands(host_workspace_root)
+        )
+        workspace_commands_enabled = _parse_enabled(data, "workspace_commands_enabled")
+        workspace_checks_enabled = _parse_enabled(data, "workspace_checks_enabled")
+        sandbox_socket = data.get("sandbox_socket")
+        if sandbox_socket is not None and (
+            not isinstance(sandbox_socket, str) or "\0" in sandbox_socket
+            or not Path(sandbox_socket).is_absolute()
+        ):
+            raise ConfigError("'sandbox_socket' must be an absolute path or null")
+        check_backend = data.get("check_backend")
+        if "check_backend" in data and check_backend not in ("systemd", "none"):
+            raise ConfigError("'check_backend' must be 'systemd' or 'none'")
+        if check_backend == "systemd" and sandbox_socket is None:
+            raise ConfigError("'sandbox_socket' is required for check_backend=systemd")
+        if check_backend == "none" and sandbox_socket is not None:
+            raise ConfigError("'sandbox_socket' is forbidden for check_backend=none")
+        if check_backend is None and "sandbox_socket" not in data and "workspace_checks" in data:
+            check_backend = "none"
         workspace_check_timeout_s = data.get(
             "workspace_check_timeout_s", DEFAULT_WORKSPACE_CHECK_TIMEOUT_S
         )
@@ -215,6 +268,11 @@ class Config:
             host_workspace_root=host_workspace_root,
             workspace_checks=workspace_checks,
             workspace_check_timeout_s=workspace_check_timeout_s,
+            workspace_commands=workspace_commands,
+            workspace_commands_enabled=workspace_commands_enabled,
+            workspace_checks_enabled=workspace_checks_enabled,
+            sandbox_socket=Path(sandbox_socket) if sandbox_socket is not None else None,
+            check_backend=check_backend,
             prompts_dir=Path(prompts_dir),
             projects=projects,
             models=models,
@@ -241,19 +299,32 @@ def _resolve_path(
     return str(p)
 
 
-def _parse_workspace_checks(block: Any) -> dict[str, tuple[str, ...]]:
+def _parse_enabled(data: dict[str, Any], key: str) -> bool:
+    enabled = data.get(key, True)
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"{key!r} must be a boolean")
+    return enabled
+
+
+def _parse_workspace_catalog(data: dict[str, Any], key: str, *,
+                             trusted_root: Path | None = None) -> dict[str, tuple[str, ...]]:
+    block = data[key]
     if not isinstance(block, dict):
-        raise ConfigError("'workspace_checks' must map names to command argument lists")
+        raise ConfigError(f"{key!r} must map names to command argument lists")
     checks = {}
     for name, argv in block.items():
         if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
-            raise ConfigError("'workspace_checks' names must be lowercase identifiers")
+            raise ConfigError(f"{key!r} names must be lowercase identifiers")
         if not isinstance(argv, list) or not argv or any(
             not isinstance(arg, str) or not arg or "\0" in arg for arg in argv
         ):
-            raise ConfigError(f"workspace_checks[{name!r}] must be a non-empty list of strings")
-        if not (Path(argv[0]).is_absolute() or "/" not in argv[0]):
-            raise ConfigError(f"workspace_checks[{name!r}] executable must be absolute or on PATH")
+            raise ConfigError(f"{key}[{name!r}] must be a non-empty list of strings")
+        executable = Path(argv[0])
+        if trusted_root is not None:
+            if not executable.is_absolute() or executable.resolve().is_relative_to(trusted_root):
+                raise ConfigError(f"{key}[{name!r}] executable must be absolute and outside workspaces")
+        elif not (executable.is_absolute() or "/" not in argv[0]):
+            raise ConfigError(f"{key}[{name!r}] executable must be absolute or on PATH")
         checks[name] = tuple(argv)
     return checks
 

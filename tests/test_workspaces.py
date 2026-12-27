@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import signal
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID
 
 import pytest
 from khonliang_bus.testing import AgentTestHarness
@@ -40,7 +44,7 @@ def local_repos(tmp_path):
 def harness_factory(temp_config_file, tmp_path, local_repos):
     async def make(**settings):
         harness = AgentTestHarness(DeveloperAgent, config_path=str(temp_config_file({
-            "host_workspace_root": str(tmp_path / "workspaces"), **settings,
+            "host_workspace_root": str(tmp_path / "workspaces"), "check_backend": "none", **settings,
         })))
         source, _ = local_repos
         registered = await harness.call("dev_repos_register", {
@@ -314,6 +318,195 @@ async def test_check_timeout_is_bounded_despite_detached_stdout(harness_factory,
                 os.kill(int(pidfile.read_text()), signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+@pytest.mark.asyncio
+async def test_tier_zero_rejects_non_schema_args(harness_factory, tmp_path):
+    harness = await harness_factory()
+    entry = await create(harness)
+    (Path(entry["path"]) / "escape").symlink_to(tmp_path)
+    for command, args in (
+        ("git_status", ["--untracked-files=all"]),
+        ("git_diff", ["--ext-diff"]),
+        ("git_diff", ["--cached", "--stat"]),
+        ("git_diff", ["../outside"]),
+        ("git_log", ["-n", "-1"]),
+        ("git_log", ["-n", "1", "--all"]),
+        ("git_show", ["HEAD"]),
+        ("git_show", ["HEAD~0:a.txt"]),
+        ("git_show", []),
+        ("ruff_check", ["--fix"]),
+        ("ruff_format_check", ["a.txt"]),
+        ("compileall", ["escape"]),
+        ("compileall", [str(tmp_path)]),
+        ("sh", []),
+    ):
+        result = await harness.call("workspace_command", {
+            "workspace": entry["workspace"], "command": command, "args": args,
+        })
+        assert "error" in result, (command, args, result)
+
+
+@pytest.mark.asyncio
+async def test_tier_zero_git_hardening_and_literal_diff(harness_factory, monkeypatch):
+    harness = await harness_factory()
+    entry = await create(harness)
+    (Path(entry["path"]) / "a.txt").write_text("replacement\n")
+    spawn = asyncio.create_subprocess_exec
+    calls = []
+
+    async def record(*argv, **kwargs):
+        calls.append((argv, kwargs["env"]))
+        return await spawn(*argv, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
+    result = await harness.call("workspace_command", {
+        "workspace": entry["workspace"], "command": "git_diff", "args": ["a.txt"],
+    })
+    assert result["exit_code"] == 0 and "+replacement" in result["output_tail"]
+    (argv, env), = calls
+    assert argv[0] == "/usr/bin/git"
+    assert {key: env[key] for key in ("GIT_CONFIG_NOSYSTEM", "GIT_PAGER", "GIT_TERMINAL_PROMPT")} == {
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0",
+    }
+    for flag in ("safe.bareRepository=explicit", "core.hooksPath=/dev/null", "core.fsmonitor=false"):
+        assert argv[argv.index(flag) - 1] == "-c"
+    assert argv[-2:] == ("--", "a.txt")
+    assert {"--no-ext-diff", "--no-textconv"}.issubset(argv)
+
+
+@pytest.mark.asyncio
+async def test_workspace_command_refuses_repointed_gitfile(harness_factory):
+    harness = await harness_factory()
+    other = await create(harness)
+    entry = await create(harness, branch="feat/second")
+    root = Path(entry["path"])
+    (root / ".git").write_bytes((Path(other["path"]) / ".git").read_bytes())
+    assert "metadata" in (await harness.call("workspace_command", {
+        "workspace": entry["workspace"], "command": "git_status",
+    }))["error"]
+
+
+@pytest.mark.asyncio
+async def test_git_status_refuses_workspace_pointing_at_unregistered_gitdir(harness_factory):
+    harness = await harness_factory()
+    entry = await create(harness)
+    root = Path(entry["path"])
+    planted = root / "planted.git"
+    git(root, "init", "--bare", str(planted))
+    git(planted, "config", "core.fsmonitor", "true")
+    (root / ".git").write_text(f"gitdir: {planted}\n")
+    assert await harness.call("git_status", {"cwd": str(root)}) == {"error": "cwd_not_allowed"}
+
+
+@pytest.mark.asyncio
+async def test_tier_one_refuses_implicit_backend(temp_config_file):
+    harness = AgentTestHarness(DeveloperAgent, config_path=str(temp_config_file()))
+    for skill, args in (
+        ("workspace_run", {"workspace": "sample/main", "check": "pytest"}),
+        ("run_tests", {"project": "developer"}),
+    ):
+        assert "check_backend" in (await harness.call(skill, args))["error"]
+
+
+@pytest.mark.asyncio
+async def test_tiers_can_be_disabled_independently(harness_factory, local_repos):
+    source, _ = local_repos
+    harness = await harness_factory(
+        workspace_commands_enabled=False, workspace_checks_enabled=True,
+        workspace_checks={"act": [sys.executable, "-c", "print('allowed')"]},
+    )
+    workspace = (await create(harness))["workspace"]
+    assert "disabled" in (await harness.call("workspace_command", {
+        "workspace": workspace, "command": "git_status",
+    }))["error"]
+    assert (await harness.call("workspace_run", {
+        "workspace": workspace, "check": "act",
+    }))["output_tail"] == "allowed\n"
+
+    harness = await harness_factory(
+        workspace_checks_enabled=False, projects={"sample": {"repo": str(source)}},
+    )
+    workspace = (await create(harness, branch="feat/disabled-checks"))["workspace"]
+    assert (await harness.call("workspace_command", {
+        "workspace": workspace, "command": "git_status",
+    }))["passed"]
+    for skill, args in (
+        ("workspace_run", {"workspace": workspace, "check": "act"}),
+        ("run_tests", {"project": "sample"}),
+    ):
+        assert "disabled" in (await harness.call(skill, args))["error"]
+
+
+@pytest.mark.asyncio
+async def test_unisolated_backend_logs_only_once(harness_factory, caplog, monkeypatch):
+    from developer import workspaces
+
+    monkeypatch.setattr(workspaces, "_warned_local", False)
+    harness = await harness_factory(workspace_checks={
+        "act": [sys.executable, "-c", "print('local')"],
+    })
+    entry = await create(harness)
+    for _ in range(2):
+        result = await harness.call("workspace_run", {"workspace": entry["workspace"], "check": "act"})
+        assert result["output_tail"] == "local\n"
+    assert sum("tier 1 checks run locally without isolation" in record.message for record in caplog.records) == 1
+
+
+@pytest.mark.asyncio
+async def test_sandbox_routes_both_skills_and_never_falls_back(harness_factory, local_repos, monkeypatch):
+    source, _ = local_repos
+    requests = []
+
+    async def reply(reader, writer):
+        try:
+            request = json.loads(await reader.readline())
+            requests.append(request)
+            writer.write(json.dumps({
+                "request_id": request["request_id"], "exit_code": 0, "timed_out": False,
+                "duration_s": 0.08, "output_tail": "1 passed in 0.08s\n", "error": None,
+            }).encode() + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    with TemporaryDirectory(prefix="kl-") as directory:
+        socket = str(Path(directory) / "runner.sock")
+        harness = await harness_factory(
+            check_backend="systemd", sandbox_socket=socket, workspace_checks={},
+            projects={"sample": {"repo": str(source)}},
+        )
+        entry = await create(harness)
+        root = Path(entry["path"])
+
+        async def no_local_process(*args, **kwargs):
+            pytest.fail("configured sandbox must not launch a local process")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", no_local_process)
+        workspace_run = {"workspace": entry["workspace"], "check": "act", "extra_args": ["-j", "unit"]}
+        run_tests = {
+            "project": "sample", "workspace": entry["workspace"],
+            "target": "a.txt::test_one", "extra_args": ["-x"],
+        }
+        async with await asyncio.start_unix_server(reply, socket):
+            missing = await harness.call("run_tests", {"project": "sample"})
+            assert "pass workspace=" in missing["error"]
+            result = await harness.call("workspace_run", workspace_run)
+            assert result["passed"] is True and result["output_tail"] == "1 passed in 0.08s\n"
+            result = await harness.call("run_tests", run_tests)
+            assert result["passed"] == 1 and result["returncode"] == 0
+        for skill, args in (("workspace_run", workspace_run), ("run_tests", run_tests)):
+            assert "sandbox runner unavailable" in (await harness.call(skill, args))["error"]
+
+    assert len(requests) == 2
+    ids = [request.pop("request_id") for request in requests]
+    assert ids[0] != ids[1] and all(UUID(value).version == 4 for value in ids)
+    assert requests == [
+        {"op": "run", "check": "act", "workspace": str(root), "args": ["-j", "unit"]},
+        {"op": "run", "check": "pytest", "workspace": str(root),
+         "args": ["-x", f"{root / 'a.txt'}::test_one"]},
+    ]
 
 
 @pytest.mark.asyncio

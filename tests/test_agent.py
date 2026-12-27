@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 
 import pytest
 from khonliang_bus.testing import AgentTestHarness
@@ -12,7 +14,9 @@ from developer.agent import DeveloperAgent
 @pytest.fixture
 def harness(temp_config_file, tmp_path):
     return AgentTestHarness(
-        DeveloperAgent, config_path=str(temp_config_file({"host_workspace_root": str(tmp_path)})),
+        DeveloperAgent, config_path=str(temp_config_file({
+            "host_workspace_root": str(tmp_path / "workspaces"), "check_backend": "none",
+        })),
     )
 
 
@@ -286,7 +290,7 @@ def test_evaluate_spec_requires_researcher(harness):
 
 
 @pytest.fixture
-def git_repo(tmp_path):
+def unregistered_git_repo(tmp_path):
     # Use a subdir so we don't collide with the temp_config_file fixture
     # which writes config.yaml into the same tmp_path; git would see it
     # as untracked and the status tests would fail spuriously.
@@ -307,6 +311,12 @@ def git_repo(tmp_path):
     return repo_dir
 
 
+@pytest.fixture
+def git_repo(harness, unregistered_git_repo):
+    harness.agent.pipeline.dev_repos.register("git-test", str(unregistered_git_repo))
+    return unregistered_git_repo
+
+
 @pytest.mark.asyncio
 async def test_git_status_handler_clean(harness, git_repo):
     result = await harness.call("git_status", {"cwd": str(git_repo)})
@@ -323,10 +333,9 @@ async def test_git_status_handler_requires_cwd(harness):
 
 
 @pytest.mark.asyncio
-async def test_git_status_handler_reports_error_for_non_repo(harness, tmp_path):
-    result = await harness.call("git_status", {"cwd": str(tmp_path)})
-    assert "error" in result
-    assert "not a git repository" in result["error"]
+async def test_git_status_handler_refuses_an_unregistered_repo(harness, unregistered_git_repo):
+    result = await harness.call("git_status", {"cwd": str(unregistered_git_repo)})
+    assert result == {"error": "cwd_not_allowed"}
 
 
 @pytest.mark.asyncio
@@ -4946,7 +4955,8 @@ def test_dev_repos_skills_registered(harness):
 
 
 @pytest.mark.asyncio
-async def test_dev_repos_register_and_get(harness, git_repo):
+async def test_dev_repos_register_and_get(harness, unregistered_git_repo):
+    git_repo = unregistered_git_repo
     registered = await harness.call("dev_repos_register", {
         "project": "developer",
         "repo_path": str(git_repo),
@@ -4972,7 +4982,8 @@ async def test_dev_repos_register_requires_project_and_repo_path(harness):
 
 
 @pytest.mark.asyncio
-async def test_dev_repos_register_is_idempotent_upsert(harness, git_repo):
+async def test_dev_repos_register_is_idempotent_upsert(harness, unregistered_git_repo):
+    git_repo = unregistered_git_repo
     first = await harness.call("dev_repos_register", {
         "project": "developer", "repo_path": str(git_repo),
     })
@@ -4993,7 +5004,8 @@ async def test_dev_repos_get_unknown_returns_none(harness):
 
 
 @pytest.mark.asyncio
-async def test_dev_repos_list_scope_filters(harness, git_repo):
+async def test_dev_repos_list_scope_filters(harness, unregistered_git_repo):
+    git_repo = unregistered_git_repo
     await harness.call("dev_repos_register", {"project": "alpha", "repo_path": str(git_repo)})
     await harness.call("dev_repos_register", {"project": "beta", "repo_path": str(git_repo)})
 
@@ -5016,7 +5028,8 @@ async def test_dev_repos_resolve_target_unregistered(harness):
 
 
 @pytest.mark.asyncio
-async def test_dev_repos_resolve_target_resolves(harness, git_repo):
+async def test_dev_repos_resolve_target_resolves(harness, unregistered_git_repo):
+    git_repo = unregistered_git_repo
     await harness.call("dev_repos_register", {"project": "developer", "repo_path": str(git_repo)})
     fr = harness.agent.pipeline.frs.promote(
         target="developer", title="Registered target", description="d",
@@ -5034,7 +5047,8 @@ async def test_dev_repos_resolve_target_unknown_fr(harness):
 
 
 @pytest.mark.asyncio
-async def test_git_status_all_aggregates_registered_repos(harness, git_repo):
+async def test_git_status_all_aggregates_registered_repos(harness, unregistered_git_repo):
+    git_repo = unregistered_git_repo
     await harness.call("dev_repos_register", {"project": "developer", "repo_path": str(git_repo)})
 
     result = await harness.call("git_status_all", {})
@@ -5046,7 +5060,8 @@ async def test_git_status_all_aggregates_registered_repos(harness, git_repo):
 
 
 @pytest.mark.asyncio
-async def test_git_status_all_reports_error_for_broken_repo(harness, git_repo):
+async def test_git_status_all_reports_error_for_broken_repo(harness, unregistered_git_repo):
+    git_repo = unregistered_git_repo
     registered = await harness.call("dev_repos_register", {"project": "broken", "repo_path": str(git_repo)})
     assert "error" not in registered
     git_repo.rename(git_repo.with_name("moved_repo"))
@@ -5057,7 +5072,8 @@ async def test_git_status_all_reports_error_for_broken_repo(harness, git_repo):
 
 
 @pytest.mark.asyncio
-async def test_audit_repo_hygiene_all_caches_disposition(harness, git_repo):
+async def test_audit_repo_hygiene_all_caches_disposition(harness, unregistered_git_repo):
+    git_repo = unregistered_git_repo
     await harness.call("dev_repos_register", {"project": "developer", "repo_path": str(git_repo)})
 
     result = await harness.call("audit_repo_hygiene_all", {})
@@ -5376,6 +5392,46 @@ async def test_compose_extension_briefing_repo_context_honors_requested_detail(h
 # -- run_tests → store artifact routing (fr_developer_a6627bb4) --------
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [
+    ["-p", "some_plugin"], ["--rootdir", "."], ["-c", "some.ini"],
+    ["--confcutdir", "."], ["@args.txt"], ["-o", "addopts=-s"],
+    ["--unknown"], ["-k", "@args.txt"], ["-k", "-x"], "-x",
+])
+async def test_run_tests_rejects_unapproved_extra_args(harness, monkeypatch, args):
+    async def no_local_process(*args, **kwargs):
+        pytest.fail("unsafe pytest arguments must be rejected before execution")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_local_process)
+    result = await harness.call("run_tests", {"project": "developer", "extra_args": args})
+    assert "error" in result and ("extra_args" in result["error"] or "-k" in result["error"])
+
+
+@pytest.mark.asyncio
+async def test_run_tests_uses_minimal_environment(harness, monkeypatch):
+    class PytestProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return b"1 passed in 0.01s\n", None
+
+    captured = {}
+
+    async def run(*argv, **kwargs):
+        captured.update(kwargs["env"])
+        return PytestProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", run)
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")
+    monkeypatch.setenv("PYTHONPATH", "/untrusted")
+    result = await harness.call("run_tests", {"project": "developer", "extra_args": ["-x"]})
+    assert result["passed"] == 1
+    assert captured == {
+        **{key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ},
+        "PYTHONUNBUFFERED": "1",
+    }
+
+
 def _fake_run_result(*, raw_output="collected 1 item\n1 passed in 0.01s\n",
                       passed=1, failed=0, errors=0, timed_out=False):
     from developer.tests_runner import RunResult
@@ -5399,7 +5455,7 @@ async def test_run_tests_persists_pytest_output_as_store_artifact(harness, monke
 
     fake_result = _fake_run_result()
 
-    async def fake_run_pytest(*, cwd, target, timeout_s):
+    async def fake_run_pytest(**kwargs):
         return fake_result
 
     monkeypatch.setattr(tests_runner, "run_pytest", fake_run_pytest)
@@ -5442,7 +5498,7 @@ async def test_run_tests_flags_exceeds_read_cap_for_large_output(harness, monkey
     big_output = "x" * 20_001
     fake_result = _fake_run_result(raw_output=big_output)
 
-    async def fake_run_pytest(*, cwd, target, timeout_s):
+    async def fake_run_pytest(**kwargs):
         return fake_result
 
     monkeypatch.setattr(tests_runner, "run_pytest", fake_run_pytest)
@@ -5468,7 +5524,7 @@ async def test_run_tests_store_unreachable_does_not_fail_the_run(harness, monkey
 
     fake_result = _fake_run_result(passed=0, failed=1)
 
-    async def fake_run_pytest(*, cwd, target, timeout_s):
+    async def fake_run_pytest(**kwargs):
         return fake_result
 
     monkeypatch.setattr(tests_runner, "run_pytest", fake_run_pytest)
@@ -5490,7 +5546,7 @@ async def test_run_tests_store_error_envelope_yields_none_artifact_id(harness, m
 
     fake_result = _fake_run_result()
 
-    async def fake_run_pytest(*, cwd, target, timeout_s):
+    async def fake_run_pytest(**kwargs):
         return fake_result
 
     monkeypatch.setattr(tests_runner, "run_pytest", fake_run_pytest)

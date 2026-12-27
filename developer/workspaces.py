@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import json
+import logging
 import os
 import re
 import shutil
@@ -14,10 +16,12 @@ import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING
 from urllib.parse import quote
+from uuid import uuid4
 
-from developer.git_client import GitClient
+from developer.git_client import GitClient, GitGuardError
 
 if TYPE_CHECKING:
     from developer.config import Config
@@ -28,7 +32,18 @@ _MAX_TEXT_BYTES = 512 * 1024
 _OUTPUT_TAIL_BYTES = 20_000
 _CHECK_DRAIN_TIMEOUT_S = 0.25
 _REPO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
-_ACT_JOB = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]*")
+_ACT_JOB = re.compile(r"[a-zA-Z0-9_-]+")
+_GIT_REV = re.compile(r"(?:[0-9a-f]{7,40}|HEAD~[0-9]{1,9})")
+_GIT_COMMANDS = {"git_status", "git_diff", "git_log", "git_show"}
+_GIT_FLAGS = (
+    "-c", "safe.bareRepository=explicit",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+)
+_SANDBOX_REPLY_LIMIT = 256 * 1024
+_LOCAL_WARNING_LOCK = Lock()
+_warned_local = False
+logger = logging.getLogger(__name__)
 
 
 class WorkspaceError(ValueError):
@@ -125,13 +140,13 @@ def _write_text(path: Path, data: bytes) -> None:
 
 
 def _git(path: Path, *args: str, optional: bool = False) -> str | None:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CEILING_DIRECTORIES": str(path.parent)}
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0",
+           "GIT_CEILING_DIRECTORIES": str(path.parent)}
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
         env.pop(key, None)
     try:
         result = subprocess.run(
-            ["git", "-c", f"safe.directory={path}", "-c", "safe.bareRepository=explicit",
-             "-c", "core.hooksPath=/dev/null", *args],
+            ["git", "-c", f"safe.directory={path}", *_GIT_FLAGS, *args],
             cwd=path, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
         )
     except subprocess.TimeoutExpired:
@@ -143,6 +158,102 @@ def _git(path: Path, *args: str, optional: bool = False) -> str | None:
         detail = result.stderr.decode("utf-8", errors="replace").strip() if args[0] != "fetch" else ""
         raise WorkspaceError(f"git {args[0]} failed" + (f": {detail}" if detail else ""))
     return os.fsdecode(result.stdout)
+
+
+def _gitdir(path: Path) -> Path:
+    marker = path / ".git"
+    if marker.is_symlink():
+        raise WorkspaceError("workspace .git must not be a symlink")
+    if marker.is_dir():
+        return marker
+    directive = _read_text(marker).rstrip("\n")
+    if not directive.startswith("gitdir: ") or "\n" in directive:
+        raise WorkspaceError("invalid worktree .git file")
+    return _resolve(path / directive.removeprefix("gitdir: "))
+
+
+def _linked_gitdir(worktree: Path, source: Path | None = None) -> Path:
+    if not (worktree / ".git").is_file():
+        raise WorkspaceError("expected a linked worktree with a .git file")
+    gitdir = _gitdir(worktree)
+    common = gitdir / "commondir"
+    if gitdir.parent.name != "worktrees" or not common.is_file():
+        raise WorkspaceError("invalid linked worktree metadata")
+    if source is not None:
+        source_gitdir = _gitdir(source)
+        source_common = source_gitdir / "commondir"
+        if source_common.is_file():
+            source_gitdir = _resolve(source_gitdir / _read_text(source_common).strip())
+        if gitdir.parent != source_gitdir / "worktrees":
+            raise WorkspaceError("workspace does not belong to the registered repo")
+    if (_resolve(gitdir / _read_text(common).strip()) != gitdir.parent.parent
+            or _resolve(gitdir / _read_text(gitdir / "gitdir").strip()) != worktree / ".git"):
+        raise WorkspaceError("invalid linked worktree metadata")
+    return gitdir
+
+
+def require_sandbox_workspace(root: Path, worktree: Path) -> None:
+    try:
+        if not worktree.is_relative_to(checked_host_workspace_root(root)):
+            raise WorkspaceError("not under the configured host workspace root")
+        _linked_gitdir(worktree)
+    except (OSError, WorkspaceError) as exc:
+        raise WorkspaceError("sandboxed run_tests needs a linked worktree; pass workspace=<workspace ID>") from exc
+
+
+def warn_unisolated_checks() -> None:
+    global _warned_local
+    with _LOCAL_WARNING_LOCK:
+        if not _warned_local:
+            logger.warning("check_backend=none: tier 1 checks run locally without isolation")
+            _warned_local = True
+
+
+async def sandbox_check(socket_path: Path, *, check: str, workspace: Path,
+                        args: list[str], timeout_s: float) -> dict:
+    request_id = str(uuid4())
+    request = {
+        "op": "run", "request_id": request_id, "check": check,
+        "workspace": str(workspace), "args": args,
+    }
+    writer = None
+    try:
+        # The runner enforces its own catalog timeout. The extra time allows
+        # transport and unit cleanup; no reply must never trigger a local run.
+        async with asyncio.timeout(timeout_s + 10):
+            reader, writer = await asyncio.open_unix_connection(socket_path, limit=_SANDBOX_REPLY_LIMIT)
+            writer.write(json.dumps(request).encode() + b"\n")
+            await writer.drain()
+            line = await reader.readline()
+            reply = json.loads(line) if line.endswith(b"\n") else None
+    except (OSError, ValueError, TimeoutError) as exc:
+        message = "sandbox outcome unknown" if writer is not None else "sandbox runner unavailable"
+        raise WorkspaceError(f"{message} ({request_id}): {exc or type(exc).__name__}") from None
+    finally:
+        if writer is not None:
+            writer.close()
+    if (not isinstance(reply, dict) or reply.get("request_id") != request_id
+            or "exit_code" not in reply or (reply["exit_code"] is not None and type(reply["exit_code"]) is not int)
+            or type(reply.get("timed_out")) is not bool
+            or type(reply.get("duration_s")) not in (int, float)
+            or not isinstance(reply.get("output_tail"), str)
+            or "error" not in reply or (reply["error"] is not None and not isinstance(reply["error"], str))):
+        raise WorkspaceError(f"sandbox outcome unknown ({request_id}): invalid runner response")
+    if reply["error"] is not None:
+        raise WorkspaceError(reply["error"])
+    return {
+        "exit_code": reply["exit_code"], "duration_s": reply["duration_s"],
+        "timed_out": reply["timed_out"],
+        "output_tail": reply["output_tail"][-_OUTPUT_TAIL_BYTES:],
+        "passed": reply["exit_code"] == 0 and not reply["timed_out"],
+    }
+
+
+def _command_env() -> dict[str, str]:
+    env = {key: os.environ[key] for key in ("HOME", "LANG", "LC_ALL", "PATH") if key in os.environ}
+    # A relative PATH entry would let an edited workspace replace an executable.
+    env["PATH"] = os.pathsep.join(entry for entry in os.get_exec_path(env) if Path(entry).is_absolute())
+    return env
 
 
 def _glob_matches(parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
@@ -199,16 +310,42 @@ class Workspaces:
             })
         return entries
 
-    def _find(self, workspace: str) -> tuple[DevRepo, Path]:
+    def _workspace_location(self, workspace: str) -> tuple[DevRepo, Path]:
         relative = _relative(workspace)
         if len(relative.parts) != 2 or relative.as_posix() != workspace:
             raise WorkspaceError("workspace must be the ID returned by workspace_create or workspace_list")
         repo = self._repo(relative.parts[0])
         root = checked_host_workspace_root(self.config.host_workspace_root)
-        for entry in self._entries(root, repo):
+        return repo, root / relative
+
+    def _find(self, workspace: str) -> tuple[DevRepo, Path]:
+        repo, location = self._workspace_location(workspace)
+        for entry in self._entries(location.parent.parent, repo):
             if entry["workspace"] == workspace:
-                return repo, Path(entry["path"])
+                _linked_gitdir(location, Path(repo.repo_path).resolve())
+                return repo, location
         raise WorkspaceError(f"workspace {workspace!r} not found")
+
+    def check_workspace(self, workspace: str, *, project_repo: Path | None = None) -> tuple[Path, Path]:
+        repo, root = self._workspace_location(workspace)
+        source = Path(repo.repo_path).resolve()
+        if project_repo is not None and source != project_repo.resolve():
+            raise WorkspaceError("workspace does not belong to the configured project repo")
+        if not root.is_dir() or _resolve(root) != root:
+            raise WorkspaceError(f"workspace {workspace!r} not found")
+        return root, _linked_gitdir(root, source)
+
+    def git_client(self, cwd: str) -> GitClient:
+        try:
+            path = Path(cwd).resolve()
+            root = self.config.host_workspace_root
+            if path.is_relative_to(root):
+                parts = path.relative_to(root).parts
+                workspace, gitdir = self.check_workspace(Path(*parts[:2]).as_posix())
+                return GitClient(path, allowed_roots=(workspace,), validated_workspace=(workspace, gitdir))
+        except (OSError, TypeError, ValueError, RuntimeError) as exc:
+            raise GitGuardError("cwd_not_allowed") from exc
+        return GitClient(path, allowed_roots=(Path(repo.repo_path) for repo in self.repos.values()))
 
     def create(self, repo: str, branch: str, base: str = "main") -> dict:
         registered = self._repo(repo)
@@ -243,6 +380,7 @@ class Workspaces:
         else:
             _git(source, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
             _git(source, "worktree", "add", "--no-track", "-b", branch, "--", str(path), base_ref)
+        _linked_gitdir(path, source)
         return {
             "workspace": path.relative_to(root).as_posix(), "path": str(path),
             "branch": branch, "head": (_git(path, "rev-parse", "HEAD") or "").strip(),
@@ -314,23 +452,16 @@ class Workspaces:
         return {"files": sorted(files)}
 
     def status(self, workspace: str) -> dict:
-        _, root = self._find(workspace)
-        return asdict(GitClient(root, allowed_roots=(root,)).status())
+        root, gitdir = self.check_workspace(workspace)
+        return asdict(GitClient(root, allowed_roots=(root,), validated_workspace=(root, gitdir)).status())
 
-    def _prepare_check(self, workspace: str, check: str, extra_args: list[str]) -> tuple[Path, list[str], dict[str, str]]:
+    def _prepare_check(self, root: Path, check: str, extra: list[str]) -> tuple[list[str], dict[str, str]]:
         command = self.config.workspace_checks.get(check)
         if command is None:
             raise WorkspaceError(f"check {check!r} is not allowlisted")
-        _, root = self._find(workspace)
         if check == "act" and os.path.lexists(root / ".actrc"):
             raise WorkspaceError("act check refused because the workspace contains .actrc")
-        extra = _check_args(root, check, extra_args)
-        env = {key: os.environ[key] for key in ("HOME", "LANG", "LC_ALL", "PATH") if key in os.environ}
-        # Resolve executables on a PATH of absolute entries only: a relative
-        # entry would let an edited workspace file replace a named check.
-        env["PATH"] = os.pathsep.join(
-            entry for entry in os.get_exec_path(env) if Path(entry).is_absolute()
-        )
+        env = _command_env()
         executable = command[0]
         if executable == "{workspace_python}":
             python = _file_path(root, ".venv/bin") / "python"
@@ -348,60 +479,161 @@ class Workspaces:
                 if arg.startswith("--job="):
                     del command_args[index]
                     break
-        return root, [resolved, *command_args, *extra], env
+        return [resolved, *command_args, *extra], env
 
     async def run(self, workspace: str, check: str, extra_args: list[str] | None = None) -> dict:
-        root, command, env = await asyncio.to_thread(self._prepare_check, workspace, check, extra_args or [])
-        started = time.monotonic()
-        process = await asyncio.create_subprocess_exec(
-            *command, cwd=root, env=env, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
-        )
-        tail = bytearray()
+        if not self.config.workspace_checks_enabled:
+            raise WorkspaceError("tier 1 workspace checks are disabled")
+        if self.config.check_backend is None:
+            raise WorkspaceError("set check_backend to systemd or none before running tier 1 checks")
+        root, _ = await asyncio.to_thread(self.check_workspace, workspace)
+        extra = await asyncio.to_thread(check_args, root, check, [] if extra_args is None else extra_args)
+        timeout = self.config.workspace_check_timeout_s
+        if self.config.check_backend == "systemd":
+            assert self.config.sandbox_socket is not None
+            return await sandbox_check(self.config.sandbox_socket, check=check, workspace=root,
+                                       args=extra, timeout_s=timeout)
+        warn_unisolated_checks()
+        command, env = await asyncio.to_thread(self._prepare_check, root, check, extra)
+        return await _capture_command(root, command, env, timeout)
 
-        async def collect() -> int:
-            assert process.stdout is not None
-            while chunk := await process.stdout.read(8192):
-                tail.extend(chunk)
-                if len(tail) > _OUTPUT_TAIL_BYTES:
-                    del tail[:-_OUTPUT_TAIL_BYTES]
-            return await process.wait()
+    async def command(self, workspace: str, command: str, args: list[str] | None = None) -> dict:
+        if not self.config.workspace_commands_enabled:
+            raise WorkspaceError("tier 0 workspace commands are disabled")
+        configured = self.config.workspace_commands.get(command)
+        if configured is None:
+            raise WorkspaceError(f"workspace command {command!r} is not allowlisted")
+        root, gitdir = await asyncio.to_thread(self.check_workspace, workspace)
+        family = Path(configured[0]).name
+        extra = await asyncio.to_thread(_command_args, root, command, args or [])
+        env = _command_env()
+        executable = configured[0]
+        if (not Path(executable).is_absolute()
+                or _resolve(Path(executable)).is_relative_to(self.config.host_workspace_root)):
+            raise WorkspaceError("tier 0 executable must be absolute and outside the host workspace root")
+        timeout = self.config.workspace_check_timeout_s
+        if family == "git" or command in _GIT_COMMANDS:
+            argv = await asyncio.to_thread(_readonly_git, executable, root, gitdir, configured[1:], env)
+            return await _capture_command(root, [*argv, *extra], env, timeout)
+        if command == "compileall":
+            # Bytecode belongs in a private temp directory, not a potentially
+            # symlinked __pycache__ in an edited workspace. -e excludes
+            # source symlinks that lead outside the workspace.
+            with tempfile.TemporaryDirectory() as cache:
+                argv = [executable, "-X", f"pycache_prefix={cache}", *configured[1:],
+                        "-e", str(root), *extra]
+                return await _capture_command(root, argv, env, timeout)
+        return await _capture_command(root, [executable, *configured[1:], *extra], env, timeout)
 
+
+async def _capture_command(root: Path, command: list[str], env: dict[str, str], timeout_s: float) -> dict:
+    started = time.monotonic()
+    process = await asyncio.create_subprocess_exec(
+        *command, cwd=root, env=env, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        start_new_session=True,
+    )
+    tail = bytearray()
+
+    async def collect() -> int:
+        assert process.stdout is not None
+        while chunk := await process.stdout.read(8192):
+            tail.extend(chunk)
+            if len(tail) > _OUTPUT_TAIL_BYTES:
+                del tail[:-_OUTPUT_TAIL_BYTES]
+        return await process.wait()
+
+    try:
+        code = await asyncio.wait_for(collect(), timeout_s)
+        timed_out = False
+    except (TimeoutError, asyncio.CancelledError) as exc:
         try:
-            code = await asyncio.wait_for(collect(), self.config.workspace_check_timeout_s)
-            timed_out = False
-        except (TimeoutError, asyncio.CancelledError) as exc:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(collect(), _CHECK_DRAIN_TIMEOUT_S)
-            except TimeoutError:
-                pass
-            finally:
-                # A descendant may have detached before the group was killed,
-                # keeping stdout open. asyncio Process has no public close().
-                process._transport.close()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            code, timed_out = 124, True
-        # Replacement characters can expand malformed UTF-8 past the byte cap.
-        output = tail.decode("utf-8", errors="replace").encode("utf-8")
-        return {
-            "exit_code": code, "duration_s": round(time.monotonic() - started, 3),
-            "output_tail": output[-_OUTPUT_TAIL_BYTES:].decode("utf-8", errors="ignore"),
-            "passed": code == 0, "timed_out": timed_out,
-        }
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(collect(), _CHECK_DRAIN_TIMEOUT_S)
+        except TimeoutError:
+            pass
+        finally:
+            # A detached descendant may still keep stdout open.
+            process._transport.close()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        code, timed_out = 124, True
+    # Replacement characters can expand malformed UTF-8 past the byte cap.
+    output = tail.decode("utf-8", errors="replace").encode("utf-8")
+    return {
+        "exit_code": code, "duration_s": round(time.monotonic() - started, 3),
+        "output_tail": output[-_OUTPUT_TAIL_BYTES:].decode("utf-8", errors="ignore"),
+        "passed": code == 0, "timed_out": timed_out,
+    }
 
 
-def _check_args(root: Path, check: str, args: list[str]) -> list[str]:
+def _readonly_git(executable: str, root: Path, gitdir: Path, command: tuple[str, ...],
+                  env: dict[str, str]) -> list[str]:
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_PAGER="cat", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
+    prefix = [executable, *_GIT_FLAGS, "--no-pager", "--literal-pathspecs",
+              f"--git-dir={gitdir}", f"--work-tree={root}"]
+    # Status/diff may clean a working-tree file selected by .gitattributes.
+    # Disable the source repo's configured drivers rather than running them.
+    try:
+        filters = subprocess.run(
+            [*prefix, "config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|required)$"],
+            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        raise WorkspaceError("git filter configuration lookup timed out") from None
+    if filters.returncode not in (0, 1):
+        raise WorkspaceError("could not read Git filter configuration")
+    for key in os.fsdecode(filters.stdout).split("\0"):
+        if "=" in key:
+            raise WorkspaceError("Git filter configuration cannot be safely overridden")
+        if key:
+            prefix.extend(("-c", key + ("=false" if key.endswith(".required") else "=")))
+    if not command:
+        raise WorkspaceError("canned Git commands require an operation")
+    operation, *fixed = command
+    if operation in ("diff", "log", "show"):
+        fixed.extend(("--no-ext-diff", "--no-textconv", "--ignore-submodules=all"))
+    elif operation == "status":
+        fixed.append("--ignore-submodules=all")
+    return [*prefix, operation, *fixed]
+
+
+def _command_args(root: Path, command: str, args: list[str]) -> list[str]:
+    if any(not arg or "\0" in arg for arg in args):
+        raise WorkspaceError("args contains an empty argument or NUL")
+    if command == "git_diff":
+        if not args or args in (["--stat"], ["--cached"]):
+            return args
+        if len(args) == 1 and not args[0].startswith("-"):
+            _file_path(root, args[0])
+            return ["--", args[0]]
+    elif command == "git_log":
+        if not args:
+            return ["-n", "20"]
+        if len(args) == 2 and args[0] == "-n" and re.fullmatch(r"[1-9][0-9]{0,8}", args[1]):
+            return [*args, "--"]
+    elif command == "git_show":
+        if len(args) == 1 and _GIT_REV.fullmatch(args[0]):
+            return [*args, "--"]
+    elif command in ("ruff_check", "compileall"):
+        if all(not arg.startswith("-") for arg in args):
+            return [str(_file_path(root, arg)) for arg in args] or [str(root)]
+    elif not args:
+        return []
+    raise WorkspaceError(f"invalid args for {command!r}")
+
+
+def check_args(root: Path, check: str, args: list[str]) -> list[str]:
+    if not isinstance(args, list) or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in args):
+        raise WorkspaceError("extra_args must be a list of non-empty strings without NUL")
     if not args:
         return []
-    if any(not arg or "\0" in arg for arg in args):
-        raise WorkspaceError("extra_args contains an empty argument or NUL")
-    if check == "act" and len(args) == 2 and args[0] == "-j" and _ACT_JOB.fullmatch(args[1]):
+    if (check == "act" and len(args) == 2 and args[0] == "-j"
+            and not args[1].startswith("-") and _ACT_JOB.fullmatch(args[1])):
         return args
     if check != "pytest":
         raise WorkspaceError(f"extra_args not allowed for {check!r}" + (" (except -j <job>)" if check == "act" else ""))
@@ -412,14 +644,21 @@ def _check_args(root: Path, check: str, args: list[str]) -> list[str]:
             checked.append(arg)
         elif arg == "-k":
             expression = next(tokens, "")
-            if not expression or expression.startswith("-"):
+            if not expression or expression.startswith(("-", "@")):
                 raise WorkspaceError("pytest -k requires a selection expression")
             checked.extend((arg, expression))
         elif arg.startswith("-") or arg.startswith("@"):
             raise WorkspaceError(f"pytest extra_args option {arg!r} is not allowed")
         else:
-            candidate = _file_path(root, arg)
-            if not candidate.exists():
-                raise WorkspaceError(f"pytest path {arg!r} does not exist in the workspace")
-            checked.append(str(candidate))
+            checked.append(pytest_target(root, arg))
     return checked
+
+
+def pytest_target(root: Path, arg: str) -> str:
+    if not isinstance(arg, str) or arg.startswith(("-", "@")) or "\0" in arg:
+        raise WorkspaceError("pytest target must be a workspace path or node ID")
+    path, separator, node = arg.partition("::")
+    candidate = _file_path(root, path)
+    if not candidate.exists() or (separator and not node):
+        raise WorkspaceError(f"invalid pytest target {arg!r} in the workspace")
+    return f"{candidate}{separator}{node}"

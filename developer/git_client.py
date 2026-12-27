@@ -186,7 +186,11 @@ class GitClient:
     don't need to know GitPython's object model.
     """
 
-    def __init__(self, cwd: str | Path, *, allowed_roots: Iterable[Path] | None = None):
+    def __init__(self, cwd: str | Path, *, allowed_roots: Iterable[Path] | None = None,
+                 validated_workspace: tuple[Path, Path] | None = None):
+        # Set only after the workspace service has checked the gitfile and
+        # verified the gitdir against the registered source repository.
+        self._workspace = validated_workspace
         self._allowed_roots = (
             tuple(path.resolve() for path in allowed_roots)
             if allowed_roots is not None else None
@@ -258,6 +262,10 @@ class GitClient:
             repo_root = Path(repo.working_tree_dir or repo.git_dir).resolve()
             # A cwd inside the boundary must not discover a Git repo above it.
             self._require_allowed(repo_root)
+            if self._workspace is not None:
+                workspace_root, gitdir = self._workspace
+                if repo_root != workspace_root or Path(repo.git_dir).resolve() != gitdir:
+                    raise GitGuardError("cwd_not_allowed")
             repo.git.update_environment(
                 GIT_CONFIG_COUNT="2",
                 GIT_CONFIG_KEY_0="safe.directory",
@@ -265,6 +273,14 @@ class GitClient:
                 GIT_CONFIG_KEY_1="safe.bareRepository",
                 GIT_CONFIG_VALUE_1="explicit",
             )
+            if self._workspace is not None:
+                repo.git.update_environment(
+                    GIT_CONFIG_COUNT="4",
+                    GIT_CONFIG_KEY_2="core.hooksPath", GIT_CONFIG_VALUE_2=os.devnull,
+                    GIT_CONFIG_KEY_3="core.fsmonitor", GIT_CONFIG_VALUE_3="false",
+                    GIT_CONFIG_NOSYSTEM="1", GIT_PAGER="cat", GIT_TERMINAL_PROMPT="0",
+                    GIT_DIR=str(gitdir), GIT_WORK_TREE=str(workspace_root),
+                )
             self._repo = repo
         return self._repo
 
@@ -506,6 +522,8 @@ class GitClient:
                 args = [ref_a]
             else:
                 args = [f"{ref_a}..{ref_b}"]
+            if self._workspace is not None:
+                args[:0] = ["--no-ext-diff", "--no-textconv"]
             if paths:
                 args.append("--")
                 args.extend(paths)
@@ -522,7 +540,8 @@ class GitClient:
         """
         repo = self._get_repo()
         try:
-            return repo.git.diff("--cached")
+            options = ("--no-ext-diff", "--no-textconv") if self._workspace is not None else ()
+            return repo.git.diff("--cached", *options)
         except Exception as e:
             raise GitClientError(f"diff --cached failed: {e}") from e
 
@@ -765,7 +784,9 @@ class GitClient:
                 # If an author override is supplied, use GitPython's Actor
                 # object rather than mutating os.environ (which would leak
                 # into unrelated operations in a long-running agent).
-                commit_kwargs: dict[str, Any] = {}
+                # GitPython runs index.commit hooks itself, rather than
+                # honoring the Git CLI's core.hooksPath override.
+                commit_kwargs: dict[str, Any] = {"skip_hooks": True} if self._workspace is not None else {}
                 if author:
                     from git import Actor
                     name = author.split("<")[0].strip() or "Unknown"

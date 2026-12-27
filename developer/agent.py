@@ -37,7 +37,11 @@ from developer import integration_scan
 from developer import project_ecosystem as _project_ecosystem
 from developer.git_client import GitClient, GitClientError
 from developer.project_store import DEFAULT_PROJECT, ProjectDuplicateError
-from developer.workspaces import WorkspaceError, Workspaces, checked_host_workspace_root
+from developer.workspaces import (
+    WorkspaceError,
+    Workspaces,
+    require_sandbox_workspace,
+)
 
 
 _PAPER_STRUCK_TOPIC = "research.paper.struck"
@@ -84,7 +88,15 @@ _WORKSPACE_SKILLS = {
         "workspace": _WORKSPACE_ID,
         "glob": {"type": "string", "default": "**/*"},
     }),
-    "run": ("Run a configured check (by default pytest or act) without a shell. "
+    "command": ("Run a tier 0 canned command without executing repository code", {
+        "workspace": _WORKSPACE_ID,
+        "command": {"type": "string", "required": True},
+        "args": {
+            "type": "array", "items": {"type": "string"},
+            "description": "Command-specific arguments; see developer_guide",
+        },
+    }),
+    "run": ("Run a tier 1 check (by default pytest or act) using the configured backend. "
             "For MCP, set mcp_timeout above the check timeout (e.g. 960s for the default).", {
         "workspace": _WORKSPACE_ID,
         "check": {"type": "string", "required": True},
@@ -1136,9 +1148,12 @@ class DeveloperAgent(BaseAgent):
             # serve cheap digest to Claude instead of raw pytest output)
             Skill("run_tests", "Run project pytest suite and return a distilled digest",
                   {"project": {"type": "string", "required": True},
-                   "target": {"type": "string", "default": ""},
+                   "target": {"type": "string", "default": "", "description": "Relative pytest path or node ID"},
+                   "workspace": {"type": "string", "description": "Linked workspace ID for the configured project repo"},
+                   "extra_args": {"type": "array", "items": {"type": "string"},
+                                  "description": "pytest -x, -k <expression>, or relative paths"},
                    "detail": {"type": "string", "default": "brief"},
-                   "timeout_s": {"type": "number", "default": 300}},
+                   "timeout_s": {"type": "number", "default": 300, "description": "Local mode only"}},
                   since="0.3.0"),
             Skill("pr_ready", "Classify GitHub PR review and merge readiness",
                   {"repo": {"type": "string", "required": True,
@@ -3877,13 +3892,14 @@ class DeveloperAgent(BaseAgent):
         """
 
         scope = _parse_paths(args.get("scope")) or None
-        repos = self.pipeline.dev_repos.list(scope=scope)
+        pipeline = self.pipeline
+        repos = pipeline.dev_repos.list(scope=scope)
+        workspaces = Workspaces(pipeline.config, repos if scope is None else pipeline.dev_repos.list())
         results = []
         for repo in repos:
             entry: dict[str, Any] = {"project": repo.project, "repo_path": repo.repo_path}
             try:
-                repo_path = Path(repo.repo_path)
-                s = GitClient(repo_path, allowed_roots=(repo_path,)).status()
+                s = workspaces.git_client(repo.repo_path).status()
             except GitClientError as e:
                 entry["error"] = str(e)
             else:
@@ -4544,8 +4560,8 @@ class DeveloperAgent(BaseAgent):
         pipeline = self.pipeline
         workspaces = Workspaces(pipeline.config, pipeline.dev_repos.list())
         try:
-            if action == "run":
-                return await workspaces.run(**args)
+            if action in ("run", "command"):
+                return await getattr(workspaces, action)(**args)
             return await asyncio.to_thread(getattr(workspaces, action), **args)
         except (OSError, WorkspaceError, GitClientError) as exc:
             return {"error": str(exc)}
@@ -4578,6 +4594,10 @@ class DeveloperAgent(BaseAgent):
     async def handle_workspace_list_files(self, args):
         return await self._workspace("list_files", args)
 
+    @handler("workspace_command")
+    async def handle_workspace_command(self, args):
+        return await self._workspace("command", args)
+
     @handler("workspace_run")
     async def handle_workspace_run(self, args):
         return await self._workspace("run", args)
@@ -4588,14 +4608,7 @@ class DeveloperAgent(BaseAgent):
 
     def _git_client(self, cwd: str) -> GitClient:
         pipeline = self.pipeline
-        roots = [Path(repo.repo_path) for repo in pipeline.dev_repos.list()]
-        try:
-            roots.append(checked_host_workspace_root(pipeline.config.host_workspace_root))
-        except (FileNotFoundError, WorkspaceError):
-            # An unprovisioned or invalid workspace root never grants access;
-            # registered repo operations can still be used independently.
-            pass
-        return GitClient(cwd, allowed_roots=roots)
+        return Workspaces(pipeline.config, pipeline.dev_repos.list()).git_client(cwd)
 
     @handler("git_status")
     async def handle_git_status(self, args):
@@ -5123,7 +5136,7 @@ class DeveloperAgent(BaseAgent):
     async def handle_run_tests(self, args):
         """Run pytest in a configured project and return a distilled digest.
 
-        Pay the test-run cost locally, serve a compact digest to Claude.
+        Use the configured backend and serve a compact digest to Claude.
         ``detail=full`` adds per-failure trace excerpts (5–10 lines each)
         on top of ``brief``; raw pytest output is only inlined as a fallback
         when parsing fails entirely.
@@ -5135,6 +5148,10 @@ class DeveloperAgent(BaseAgent):
             return {"error": "project is required (must be a configured project name)"}
 
         config = self.pipeline.config
+        if not config.workspace_checks_enabled:
+            return {"error": "tier 1 workspace checks are disabled"}
+        if config.check_backend is None:
+            return {"error": "set check_backend to systemd or none before running tier 1 checks"}
         if project not in config.projects:
             return {
                 "error": f"unknown project {project!r}",
@@ -5148,17 +5165,29 @@ class DeveloperAgent(BaseAgent):
         except (TypeError, ValueError):
             timeout_s = tests_runner.DEFAULT_TIMEOUT_SECONDS
 
-        cwd = config.projects[project].repo
+        cwd = config.projects[project].repo.resolve()
+        workspace = args.get("workspace")
         try:
+            if workspace is not None:
+                if not isinstance(workspace, str):
+                    return {"error": "workspace must be a string"}
+                workspaces = Workspaces(config, self.pipeline.dev_repos.list())
+                cwd, _ = await asyncio.to_thread(workspaces.check_workspace, workspace, project_repo=cwd)
+            elif config.sandbox_socket is not None:
+                await asyncio.to_thread(require_sandbox_workspace, config.host_workspace_root, cwd)
             result = await tests_runner.run_pytest(
-                cwd=cwd, target=target, timeout_s=timeout_s,
+                cwd=cwd, target=target, timeout_s=timeout_s, extra_args=args.get("extra_args"),
+                sandbox_socket=config.sandbox_socket, sandbox_timeout_s=config.workspace_check_timeout_s,
             )
+        except (OSError, WorkspaceError) as e:
+            return {"error": str(e)}
         except Exception as e:
             await self.report_gap("run_tests", f"pytest launch failed in {cwd}: {e}")
             raise
 
         artifact_id = await self._persist_run_tests_artifact(
             project=project, cwd=str(cwd), target=target, result=result,
+            sandboxed=config.sandbox_socket is not None,
         )
 
         return {
@@ -5177,7 +5206,7 @@ class DeveloperAgent(BaseAgent):
         }
 
     async def _persist_run_tests_artifact(
-        self, *, project: str, cwd: str, target: str, result,
+        self, *, project: str, cwd: str, target: str, result, sandboxed: bool,
     ) -> str | None:
         """Best-effort: stage raw pytest output as a store artifact.
 
@@ -5192,11 +5221,16 @@ class DeveloperAgent(BaseAgent):
         case at ~7s, not the naively-expected 5s.
         """
 
-        try:
-            # cwd comes from operator config, not a caller, so the dev-repo guard does not apply.
-            short_sha = GitClient(Path(cwd), allowed_roots=(Path(cwd),)).rev_parse("HEAD")[:12]
-        except GitClientError:
-            short_sha = "unknown"
+        title = project
+        if not sandboxed:
+            try:
+                path = Path(cwd)
+                git = (self._git_client(cwd) if path.is_relative_to(self.pipeline.config.host_workspace_root)
+                       else GitClient(path, allowed_roots=(path,)))
+                short_sha = git.rev_parse("HEAD")[:12]
+            except GitClientError:
+                short_sha = "unknown"
+            title = f"{project} @ {short_sha}"
 
         raw = result.raw_output
         try:
@@ -5205,7 +5239,7 @@ class DeveloperAgent(BaseAgent):
                 operation="artifact_create",
                 args={
                     "kind": "pytest_output",
-                    "title": f"{project} @ {short_sha}"[:200],
+                    "title": title[:200],
                     "content": raw,
                     "content_type": "text/plain",
                     "producer": getattr(self, "agent_id", "developer"),
