@@ -166,8 +166,9 @@ def workflow_guides() -> list[dict[str, Any]]:
                        "-> commit + push -> re-request",
                  "skills": ["git_stage", "review_staged_diff", "git_commit",
                             "git_push", "request_copilot_review"],
-                 "notes": "See 'Review a PR' in specs/bus-mcp/use-cases.md "
-                          "for the fix, push, and re-review cycle."},
+                 "notes": "In each round, fix review findings immediately, "
+                          "stage the fixes, and re-run the staged pre-push "
+                          "review before pushing."},
                 {"do": "Iterate until saturation, then merge",
                  "skills": ["pr_ready", "merge_pr"],
                  "notes": "See detect_saturation in developer/pr_review_rounds.py "
