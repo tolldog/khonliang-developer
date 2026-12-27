@@ -34,6 +34,7 @@ class RecordingGithub(FakeGithub):
         self.update_repo = AsyncMock()
         self.set_branch_protection = AsyncMock()
         self.create_pr = AsyncMock(return_value={"html_url": REMOTE + "/pull/7"})
+        self.find_open_pr_for_branch = AsyncMock(return_value=None)
 
 
 @pytest.fixture
@@ -181,7 +182,7 @@ def test_protection_preserves_settings_and_translates_read_only_fields():
     }
     assert protection_put_body(existing) == {
         "required_status_checks": {
-            "strict": True, "contexts": ["build", "lint"],
+            "strict": True,
             "checks": [{"context": "build", "app_id": 9}, {"context": "lint", "app_id": -1}],
         },
         "required_pull_request_reviews": {
@@ -202,6 +203,10 @@ def test_protection_preserves_settings_and_translates_read_only_fields():
         "lock_branch": True,
         "allow_fork_syncing": True,
     }
+    legacy_checks = {"strict": False, "contexts": ["build"]}
+    assert protection_put_body({
+        "required_status_checks": {**legacy_checks, "url": "not-a-put-field"},
+    })["required_status_checks"] == legacy_checks
     assert protection_put_body(None) == {
         "required_status_checks": None, "enforce_admins": False,
         "required_pull_request_reviews": {"required_approving_review_count": 0},
@@ -250,25 +255,40 @@ async def test_webhook_install_status_uses_bus_response(ports, response, status)
     ports.webhook_install.assert_awaited_once_with(REPO)
 
 
-@pytest.mark.parametrize("mode", ["apply", "dry-run", "missing-upstream", "default-is-files-branch"])
+@pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+@pytest.mark.parametrize(("scenario", "skip_detail"), [
+    ("ready", None),
+    ("missing-upstream", "HEAD must match refs/remotes/origin/main; fetch and check out that commit"),
+    ("mismatched-upstream", "HEAD must match refs/remotes/origin/main; fetch and check out that commit"),
+    ("unknown-default", "verify the GitHub default branch before opening a draft PR"),
+    ("reserved-default", f"{FILES_BRANCH} is reserved for the defaults PR; use a different default branch"),
+    ("open-pr", f"defaults PR already open: {REMOTE}/pull/7"),
+    ("pr-lookup-failed", "could not check for an open defaults PR: lookup denied"),
+])
 @pytest.mark.asyncio
-async def test_reconcile_draft_pr_never_changes_checkout(tmp_path, projects, mode):
+async def test_reconcile_draft_pr_never_changes_checkout(tmp_path, projects, apply, scenario, skip_detail):
     clone = _make_clone(tmp_path / "checkout", {".gitignore": "*.pyc\nlocal-only\n"})
     head = _git("rev-parse", "HEAD", cwd=clone).strip()
-    if mode != "missing-upstream":
+    if scenario != "missing-upstream":
         _git("update-ref", "refs/remotes/origin/main", head, cwd=clone)
+    if scenario == "mismatched-upstream":
+        _git("commit", "-q", "--allow-empty", "-m", "ahead of origin", cwd=clone)
+        head = _git("rev-parse", "HEAD", cwd=clone).strip()
     index = (clone / ".git" / "index").read_bytes()
     objects = _git("count-objects", cwd=clone)
-    github = RecordingGithub(
-        repo=COMPLIANT_REPO | {"default_branch": FILES_BRANCH} if mode == "default-is-files-branch" else None,
-    )
+    default_branch = {"unknown-default": "", "reserved-default": FILES_BRANCH}.get(scenario, "main")
+    github = RecordingGithub(repo=COMPLIANT_REPO | {"default_branch": default_branch})
+    if scenario == "open-pr":
+        github.find_open_pr_for_branch.return_value = {"number": 7, "html_url": REMOTE + "/pull/7"}
+    elif scenario == "pr-lookup-failed":
+        github.find_open_pr_for_branch.side_effect = GithubClientError("lookup denied")
     push = AsyncMock()
     webhook = AsyncMock(return_value={"action": "created", "hook_id": 7})
 
     report = await reconcile_repo(
         remote_url=REMOTE, local_dir=str(clone), github=github,
         webhook_audit=AsyncMock(return_value={"kind": "missing"}), webhook_install=webhook,
-        projects=projects, options=ApplyOptions(apply=mode != "dry-run"), push_commit=push,
+        projects=projects, options=ApplyOptions(apply=apply), push_commit=push,
     )
 
     assert report["audit"]["commit"] == head
@@ -278,7 +298,9 @@ async def test_reconcile_draft_pr_never_changes_checkout(tmp_path, projects, mod
     assert not (clone / "README.md").exists()
     assert not (clone / CODEOWNERS_PATH).exists()
     assert (clone / ".gitignore").read_text() == "*.pyc\nlocal-only\n"
-    if mode == "apply":
+    if scenario in ("ready", "open-pr", "pr-lookup-failed"):
+        github.find_open_pr_for_branch.assert_awaited_once_with(REPO, FILES_BRANCH)
+    if apply and not skip_detail:
         push.assert_awaited_once()
         root, sha, branch = push.await_args.args
         assert (root, branch) == (clone, FILES_BRANCH)
@@ -295,15 +317,26 @@ async def test_reconcile_draft_pr_never_changes_checkout(tmp_path, projects, mod
         push.assert_not_called()
         github.create_pr.assert_not_called()
         assert _git("count-objects", cwd=clone) == objects
-        if mode == "dry-run":
-            assert report["planned"] == list(FILE_STEPS) + ["branch_protection", "webhook", "project_registration"]
-            github.update_repo.assert_not_called()
-            github.set_branch_protection.assert_not_called()
-            webhook.assert_not_called()
-            assert projects.list() == []
-        else:
-            assert {_statuses(report)[name] for name in FILE_STEPS} == {"skipped"}
-            assert report["project_registered"] is True
+    if skip_detail:
+        assert {step["name"]: step["detail"] for step in report["steps"] if step["status"] == "skipped"} == (
+            dict.fromkeys(FILE_STEPS, skip_detail)
+        )
+        if scenario == "open-pr":
+            for name in FILE_STEPS:
+                assert f"{name}: merge or close the defaults PR: {REMOTE}/pull/7" in report["next_steps"]
+    if not apply:
+        planned = ["branch_protection", "webhook", "project_registration"]
+        if default_branch != "main":
+            planned.insert(0, "default_branch")
+        if not skip_detail:
+            planned[:0] = FILE_STEPS
+        assert report["planned"] == planned
+        github.update_repo.assert_not_called()
+        github.set_branch_protection.assert_not_called()
+        webhook.assert_not_called()
+        assert projects.list() == []
+    else:
+        assert report["project_registered"] is True
 
 
 def test_add_repo_preserves_project_and_does_not_rewrite_duplicate(projects, monkeypatch):

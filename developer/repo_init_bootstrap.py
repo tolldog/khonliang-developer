@@ -97,6 +97,16 @@ def _bootstrap_checks(data: dict, options: ApplyOptions, local_dir: str) -> list
             return _check(name, STATUS_MISSING, detail, fix)
         return _check(name, STATUS_SKIPPED, skipped)
 
+    actual_branch = data.get("default_branch")
+    default_branch = options.default_branch
+    branch_check = (
+        _check(
+            "default_branch", STATUS_DRIFT, f"default branch is {actual_branch}, expected {default_branch}",
+            f"set the repo default branch to {default_branch}",
+        )
+        if actual_branch and actual_branch != default_branch
+        else _check("default_branch", STATUS_OK, f"first contents commit creates {default_branch}")
+    )
     squash_only = all(data.get(key) is expected for key, expected in SQUASH_ONLY.items())
     merge_check = (
         _check("merge_settings", STATUS_OK, "squash-only merges enabled")
@@ -113,7 +123,7 @@ def _bootstrap_checks(data: dict, options: ApplyOptions, local_dir: str) -> list
             "codeowners_copilot", options.enable_copilot_review, "CODEOWNERS absent",
             "add `* @copilot` to .github/CODEOWNERS", "enable_copilot_review=false",
         ),
-        _check("default_branch", STATUS_OK, f"first contents commit creates {options.default_branch}"),
+        branch_check,
         merge_check,
         pending(
             "branch_protection", options.enforce_pr_workflow, "branch not yet protected",
@@ -146,8 +156,8 @@ async def bootstrap_repo(
     """Bootstrap mode; returns the apply report with ``mode="bootstrap"``.
 
     ``local_dir`` (optional, absolute, absent or empty dir) is where the new
-    repo is cloned after creation and the path registered in the project
-    store; without it ``project_registration`` reports ``skipped``.
+    repo is cloned after applying defaults, including project registration
+    if enabled. Without it ``project_registration`` reports ``skipped``.
     ``clone(clone_url, path)`` defaults to ``git clone``; tests inject it.
     """
     repo = validate_name(name)
@@ -228,9 +238,21 @@ async def bootstrap_repo(
         try:
             await (clone or _git_clone)(clone_url, path)
         except Exception as e:
+            clone_instruction = f"Clone {repo} manually into {path}."
+            for step in report["steps"]:
+                if step["name"] == "project_registration" and step["status"] == STEP_APPLIED:
+                    step.update(
+                        status=STEP_FAILED,
+                        detail=f"Path was registered, but the clone failed. {clone_instruction}",
+                    )
+                    report["failed"].append("project_registration")
+                    report["defaults_applied"].remove("project_registration")
+                    report["project_registered"] = False
+                    clone_instruction = f"project_registration: {clone_instruction} The path is already registered."
+                    break
             report["steps"].append(_check("clone", STEP_FAILED, redact_url(str(e))))
             report["failed"].append("clone")
-            report["next_steps"].append(f"Clone {repo} manually into {path}.")
+            report["next_steps"].append(clone_instruction)
         else:
             report["steps"].append(_check("clone", STEP_APPLIED, f"cloned into {path}"))
             report["defaults_applied"].append("clone")

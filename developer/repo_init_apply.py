@@ -21,8 +21,8 @@ Mapping from audit status to step status:
 * ``unknown`` → ``skipped`` ("current state unreadable; not applying blind").
 * ``missing`` / ``drift`` → ``planned`` when ``options.apply`` is false
   (nothing is written), else the write is attempted → ``applied`` | ``failed``.
-  Some drifts are never auto-fixed and report ``skipped`` with a manual
-  next step (existing CODEOWNERS lacking @copilot, duplicate bus hooks).
+  Changes that cannot be made automatically or whose preconditions are
+  not met report ``skipped`` in either mode.
 
 Every step runs in its own ``try``; a failed step never stops or hides
 the later ones, and nothing that landed is rolled back.
@@ -100,8 +100,10 @@ class ApplyPorts:
     ``set_branch_protection`` (see :class:`developer.github_client.GithubClient`).
     ``webhook_install(repo)`` returns the bus ``/v1/webhooks/manage/install``
     body (``{action, hook_id, ...}``) or ``{"error": ...}``.
-    ``land_files`` is ``None`` when files cannot be written (file steps that
-    need a write then report ``skipped`` with ``land_files_reason``).
+    ``land_files`` is ``None`` when files cannot be written; file steps that
+    need a write then report ``skipped`` in either mode with ``land_files_reason``.
+    ``land_files_next_step`` can supply an action separate from that reason.
+    A configured ``land_files`` is only called when ``options.apply`` is true.
     ``read_head_file(rel)`` returns the current text at HEAD or ``None``
     (used to extend an existing .gitignore); ``None`` port = file absent.
     ``register_path`` is the checkout path recorded in the project store;
@@ -115,6 +117,7 @@ class ApplyPorts:
     land_files_reason: str = ""
     read_head_file: Optional[Callable[[str], Optional[str]]] = None
     register_path: str = ""
+    land_files_next_step: str = ""
 
 
 def readme_text(repo_name: str, description: str, template: str) -> str:
@@ -166,7 +169,9 @@ def protection_put_body(existing: dict | None) -> dict:
     status_checks = existing.get("required_status_checks")
     checks = None
     if status_checks is not None:
-        checks = {key: status_checks[key] for key in ("strict", "contexts") if key in status_checks}
+        # GET can include both forms, but PUT accepts only one.
+        keys = ("strict",) if "checks" in status_checks else ("strict", "contexts")
+        checks = {key: status_checks[key] for key in keys if key in status_checks}
         if "checks" in status_checks:
             # GET's null app_id means unrestricted. In PUT, omitting app_id
             # may select a recently observed app; -1 explicitly allows any app.
@@ -263,15 +268,15 @@ async def apply_defaults(audit: dict, *, ports: ApplyPorts, options: ApplyOption
             step.update(status=STEP_SKIPPED, detail="no checkout path to register")
             next_steps[name] = "provide a local checkout path to register"
             return
+        if name in FILE_STEPS and land_files is None:
+            step.update(status=STEP_SKIPPED, detail=ports.land_files_reason)
+            next_steps[name] = ports.land_files_next_step or ports.land_files_reason or next_steps[name]
+            return
         if not options.apply:
             step["status"] = STEP_PLANNED
             return
 
         if name in FILE_STEPS:
-            if land_files is None:
-                step.update(status=STEP_SKIPPED, detail=ports.land_files_reason)
-                next_steps[name] = ports.land_files_reason or next_steps[name]
-                return
             if name == "readme":
                 files["README.md"] = readme_text(repo_name, options.description, options.template)
             elif name == "gitignore":
@@ -440,7 +445,7 @@ async def reconcile_repo(
             ) from e
         return {"detail": "opened a draft PR", "url": pr["html_url"]}
 
-    if options.apply and any(
+    if any(
         check["name"] in FILE_STEPS and (
             check["status"] == repo_init.STATUS_MISSING
             or (check["name"] == "gitignore" and check["status"] == repo_init.STATUS_DRIFT)
@@ -448,9 +453,6 @@ async def reconcile_repo(
         for check in audit["checks"]
     ):
         try:
-            validated_root, validated_commit = repo_init._validate_local_clone(str(root), repo)
-            if (validated_root, validated_commit) != (root, commit):
-                raise repo_init.RepoInitError("checkout changed since the audit; re-run the audit")
             if not audit["default_branch"]:
                 raise repo_init.RepoInitError("verify the GitHub default branch before opening a draft PR")
             if FILES_BRANCH in (branch, audit["default_branch"]):
@@ -459,6 +461,18 @@ async def reconcile_repo(
             tracking = repo_init._git(root, "show-ref", "--verify", "--hash", tracking_ref)
             if tracking.returncode != 0 or tracking.stdout.strip() != commit:
                 raise repo_init.RepoInitError(f"HEAD must match {tracking_ref}; fetch and check out that commit")
+            try:
+                pr = await github.find_open_pr_for_branch(repo, FILES_BRANCH)
+            except Exception as e:
+                raise repo_init.RepoInitError(f"could not check for an open defaults PR: {e}") from e
+            if pr is not None:
+                url = pr["html_url"]
+                ports.land_files_next_step = f"merge or close the defaults PR: {url}"
+                raise repo_init.RepoInitError(f"defaults PR already open: {url}")
+            if options.apply:
+                validated_root, validated_commit = repo_init._validate_local_clone(str(root), repo)
+                if (validated_root, validated_commit) != (root, commit):
+                    raise repo_init.RepoInitError("checkout changed since the audit; re-run the audit")
         except repo_init.RepoInitError as e:
             ports.land_files_reason = str(e)
         else:

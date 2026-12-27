@@ -72,7 +72,8 @@ def ports(tmp_path, monkeypatch):
             "clone_url": audit["clone_url"], "dry_run": not options.apply, "steps": steps,
             "defaults_applied": [s["name"] for s in steps if s["status"] == "applied"],
             "planned": [s["name"] for s in steps if s["status"] == "planned"], "failed": [],
-            "webhook": None, "project_registered": False, "next_steps": [],
+            "webhook": None, "project_registered": steps[-1]["status"] in ("applied", "already_ok"),
+            "next_steps": [],
         }
 
     apply = AsyncMock(side_effect=apply_defaults)
@@ -194,6 +195,18 @@ async def test_applies_defaults_and_clones_using_creation_response(ports, tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_creation_default_branch_mismatch_is_drift(ports):
+    ports.github.created["default_branch"] = "master"
+    await _run(ports, options=ApplyOptions(apply=True, default_branch="main"))
+
+    audit, = ports.apply.await_args.args
+    assert next(c for c in audit["checks"] if c["name"] == "default_branch") == {
+        "name": "default_branch", "status": "drift", "detail": "default branch is master, expected main",
+        "fix": "set the repo default branch to main",
+    }
+
+
+@pytest.mark.asyncio
 async def test_creation_error_skips_defaults_without_cloning(ports, tmp_path):
     ports.github.create_error = GithubClientError("creation forbidden")
     report = await _run(ports, options=ApplyOptions(apply=True), local_dir=str(tmp_path / "checkout"))
@@ -212,13 +225,31 @@ async def test_clone_failure_does_not_hide_successful_creation(ports, tmp_path):
     ports.clone.side_effect = OSError("clone failed")
     ports.github.created["allow_merge_commit"] = True
     dest = tmp_path / "checkout"
-    report = await _run(ports, options=ApplyOptions(apply=True), local_dir=str(dest))
+    options = ApplyOptions(apply=True, register_project=False)
+    report = await _run(ports, options=options, local_dir=str(dest))
     audit, = ports.apply.await_args.args
     assert next(c["status"] for c in audit["checks"] if c["name"] == "merge_settings") == "drift"
     assert report["steps"][0]["status"] == "applied"
     assert report["steps"][-1] == {"name": "clone", "status": "failed", "detail": "clone failed"}
     assert report["failed"] == ["clone"]
     assert any(str(dest) in step for step in report["next_steps"])
+
+
+@pytest.mark.asyncio
+async def test_clone_failure_downgrades_applied_project_registration(ports, tmp_path):
+    ports.clone.side_effect = OSError("clone failed")
+    dest = tmp_path / "checkout"
+    options = ApplyOptions(apply=True, register_project=True)
+    report = await _run(ports, options=options, local_dir=str(dest))
+
+    registration = next(step for step in report["steps"] if step["name"] == "project_registration")
+    assert registration["status"] == "failed"
+    assert "Path was registered, but the clone failed." in registration["detail"]
+    assert f"Clone {REPO} manually into {dest}." in registration["detail"]
+    assert report["failed"] == ["project_registration", "clone"]
+    assert "project_registration" not in report["defaults_applied"]
+    assert report["project_registered"] is False
+    assert any(f"Clone {REPO} manually into {dest}." in step for step in report["next_steps"])
 
 
 @pytest.fixture
