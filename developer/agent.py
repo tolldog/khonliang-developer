@@ -776,6 +776,30 @@ class DeveloperAgent(BaseAgent):
                    "register_project": {"type": "boolean", "default": True},
                    "enable_copilot_review": {"type": "boolean", "default": True}},
                   since="0.26.0"),
+            Skill("repo_init",
+                  "Bootstrap a new GitHub repo by name or reconcile an existing "
+                  "repo and clean clone with canonical khonliang defaults. "
+                  "Mutates only when apply=true.",
+                  {"name": {"type": "string",
+                            "description": "new repo name, optionally prefixed with tolldog/; use instead of remote_url"},
+                   "remote_url": {"type": "string",
+                                  "description": "GitHub HTTPS or SSH remote to reconcile; use instead of name"},
+                   "local_dir": {"type": "string",
+                                 "description": "absolute clone path; required for reconcile, optional destination for bootstrap"},
+                   "description": {"type": "string", "default": ""},
+                   "visibility": {"type": "string", "default": "public",
+                                  "description": "bootstrap only: public | private | internal"},
+                   "template": {"type": "string", "default": "python",
+                                "description": "python | docs | go | empty"},
+                   "project_slug": {"type": "string", "default": "khonliang"},
+                   "default_branch": {"type": "string", "default": "main"},
+                   "install_webhook": {"type": "boolean", "default": True},
+                   "enforce_pr_workflow": {"type": "boolean", "default": True},
+                   "register_project": {"type": "boolean", "default": True},
+                   "enable_copilot_review": {"type": "boolean", "default": True},
+                   "apply": {"type": "boolean", "default": False,
+                             "description": "false = plan-only dry run; true performs GitHub/bus/project-store writes"}},
+                  since="0.27.0"),
             # Pre-push reviewer orchestration (fr_developer_6ecd0c01).
             # Owns the "capture raw diff → route to reviewer" plumbing so
             # callers can't short-cut by handing the reviewer a description
@@ -1840,17 +1864,69 @@ class DeveloperAgent(BaseAgent):
         except RepoInitError as e:
             return {"error": str(e)}
 
-    async def _bus_webhook_audit(self, repo: str) -> dict:
-        """POST the bus's read-only webhook audit route for ``repo``.
+    @handler("repo_init")
+    async def handle_repo_init(self, args):
+        """Plan or apply canonical repo defaults in reconcile or bootstrap mode."""
+        from developer import repo_init_apply, repo_init_bootstrap
+        from developer.repo_init import RepoInitError
 
-        FastAPI errors arrive as ``{"detail": ...}`` with a non-2xx code;
-        any non-2xx is normalized to ``{"error": ...}`` so
-        :func:`audit_repo` reports the check as ``unknown`` rather than
-        trusting the body.
-        """
+        name = str(args.get("name") or "").strip()
+        remote_url = str(args.get("remote_url") or "").strip()
+        local_dir = str(args.get("local_dir") or "").strip()
+        if bool(name) == bool(remote_url):
+            return {"error": "exactly one of name or remote_url is required"}
+        if remote_url and not local_dir:
+            return {"error": "local_dir is required with remote_url"}
+
+        options = repo_init_apply.ApplyOptions(
+            apply=_bool_arg(args, "apply", default=False),
+            default_branch=str(args.get("default_branch") or "main").strip(),
+            template=str(args.get("template") or "python").strip().lower(),
+            project_slug=str(args.get("project_slug") or "khonliang").strip(),
+            description=str(args.get("description") or "").strip(),
+            install_webhook=_bool_arg(args, "install_webhook", default=True),
+            enforce_pr_workflow=_bool_arg(args, "enforce_pr_workflow", default=True),
+            register_project=_bool_arg(args, "register_project", default=True),
+            enable_copilot_review=_bool_arg(args, "enable_copilot_review", default=True),
+        )
+        try:
+            github = self._github_client()
+            projects = self.pipeline.projects
+            if remote_url:
+                return await repo_init_apply.reconcile_repo(
+                    remote_url=remote_url,
+                    local_dir=local_dir,
+                    github=github,
+                    webhook_audit=self._bus_webhook_audit,
+                    webhook_install=self._bus_webhook_install,
+                    projects=projects,
+                    options=options,
+                )
+            return await repo_init_bootstrap.bootstrap_repo(
+                name=name,
+                github=github,
+                webhook_install=self._bus_webhook_install,
+                projects=projects,
+                options=options,
+                visibility=str(args.get("visibility") or "public").strip().lower(),
+                local_dir=local_dir,
+            )
+        except RepoInitError as e:
+            return {"error": str(e)}
+
+    async def _bus_webhook_audit(self, repo: str) -> dict:
+        """POST the bus's read-only webhook audit route for ``repo``."""
+        return await self._bus_webhook_manage("audit", {"repo": repo})
+
+    async def _bus_webhook_install(self, repo: str) -> dict:
+        """Install or repair the bus webhook when repo_init opts into writes."""
+        return await self._bus_webhook_manage("install", {"repo": repo, "dry_run": False})
+
+    async def _bus_webhook_manage(self, action: str, payload: dict) -> dict:
+        """Normalize webhook route responses for the repo_init ports."""
         response = await self._http.post(
-            f"{self.bus_url.rstrip('/')}/v1/webhooks/manage/audit",
-            json={"repo": repo},
+            f"{self.bus_url.rstrip('/')}/v1/webhooks/manage/{action}",
+            json=payload,
         )
         try:
             body = response.json()
