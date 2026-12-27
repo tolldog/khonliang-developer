@@ -386,6 +386,7 @@ async def test_tier_zero_rejects_non_schema_args(harness_factory, tmp_path):
         ("git_show", ["HEAD~0:a.txt"]),
         ("git_show", []),
         ("ruff_check", ["--fix"]),
+        ("ruff_check", ["--config", "ruff.toml"]),
         ("ruff_format_check", ["a.txt"]),
         ("compileall", ["escape"]),
         ("compileall", [str(tmp_path)]),
@@ -427,13 +428,18 @@ async def test_ruff_ignores_path_in_registered_source_repo(harness_factory, loca
     for directory, label in ((venv, "source"), (trusted, "trusted")):
         directory.mkdir(parents=True)
         executable = directory / "ruff"
-        executable.write_text(f"#!/bin/sh\nprintf '{label}\\n'\n")
+        executable.write_text(f"#!/bin/sh\nprintf '%s\\n' '{label}' \"$@\"\n")
         executable.chmod(0o755)
     monkeypatch.setenv("PATH", f"{venv}{os.pathsep}{trusted}{os.pathsep}{os.environ['PATH']}")
     harness = await harness_factory(trusted_exec_dirs=[str(trusted)])
     entry = await create(harness)
     request = {"workspace": entry["workspace"], "command": "ruff_check"}
-    assert (await harness.call("workspace_command", request))["output_tail"] == "trusted\n"
+    for command, expected in (
+        ("ruff_check", ["check", "--no-cache", entry["path"]]),
+        ("ruff_format_check", ["format", "--check", "--no-cache"]),
+    ):
+        result = await harness.call("workspace_command", {**request, "command": command})
+        assert result["output_tail"].splitlines() == ["trusted", *expected]
 
     executable = trusted / "ruff"
     executable.unlink()

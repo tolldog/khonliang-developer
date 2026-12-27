@@ -39,9 +39,11 @@ workspace_commands_enabled: true
 #   git_diff: ["/usr/bin/git", "diff"]
 #   git_log: ["/usr/bin/git", "log", "--oneline"]
 #   git_show: ["/usr/bin/git", "show"]
-#   ruff_check: ["/absolute/path/to/ruff", "check", "--isolated", "--no-cache"]
-#   ruff_format_check: ["/absolute/path/to/ruff", "format", "--check", "--isolated", "--no-cache"]
+#   ruff_check: ["/absolute/path/to/ruff", "check", "--no-cache"]
+#   ruff_format_check: ["/absolute/path/to/ruff", "format", "--check", "--no-cache"]
 #   compileall: ["/usr/bin/python3", "-I", "-m", "compileall", "-q"]
+# Ruff discovers the project's configuration by default. To override it,
+# add "--config" and an absolute config path to the operator-owned Ruff argv.
 
 # Tier 1: use systemd with a socket once the runner is available. Explicit
 # none runs checks without isolation and logs a warning; only use it with
