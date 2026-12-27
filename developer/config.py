@@ -12,6 +12,7 @@ for researcher evidence/context calls; FR ownership lives in developer.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,17 @@ logger = logging.getLogger(__name__)
 
 class ConfigError(ValueError):
     """Raised when the developer config file is structurally invalid."""
+
+
+DEFAULT_WORKSPACE_ROOT = Path("/opt/khonliang/workspaces")
+DEFAULT_WORKSPACE_CHECK_TIMEOUT_S = 900
+
+
+def _default_workspace_checks() -> dict[str, tuple[str, ...]]:
+    return {
+        "pytest": ("{workspace_python}", "-m", "pytest", "-q"),
+        "act": ("act-pretest", "-j", "test"),
+    }
 
 
 REQUIRED_MODEL_KEYS = (
@@ -85,8 +97,8 @@ class Config:
     """Top-level developer config.
 
     Construct via :meth:`Config.load`. All path fields are absolute after
-    loading; relative paths in the YAML file are resolved against the
-    config-file's directory.
+    loading. Relative paths are resolved against the config-file's directory
+    except for ``workspace_root``, which must be specified as an absolute path.
     """
 
     config_path: Path
@@ -99,6 +111,8 @@ class Config:
     bus: BusConfig
     researcher_mcp: ResearcherMCPConfig
     raw: dict[str, Any]  # original (resolved) dict — preserved for downstream consumers
+    workspace_checks: dict[str, tuple[str, ...]] = field(default_factory=_default_workspace_checks)
+    workspace_check_timeout_s: int = DEFAULT_WORKSPACE_CHECK_TIMEOUT_S
 
     @classmethod
     def load(cls, path: str | Path) -> "Config":
@@ -139,9 +153,21 @@ class Config:
             str(Path(db_path).parent / "developer_catalog.db"),
             config_dir,
         )
-        workspace_root = _resolve_path(
-            data, "workspace_root", str(config_dir.parent), config_dir
+        raw_workspace_root = data.get("workspace_root", str(DEFAULT_WORKSPACE_ROOT))
+        if (not isinstance(raw_workspace_root, str) or "\0" in raw_workspace_root
+                or not Path(raw_workspace_root).is_absolute()):
+            raise ConfigError("'workspace_root' must be an absolute path")
+        workspace_root = Path(raw_workspace_root).resolve()
+        data["workspace_root"] = str(workspace_root)
+        workspace_checks = (
+            _parse_workspace_checks(data["workspace_checks"])
+            if "workspace_checks" in data else _default_workspace_checks()
         )
+        workspace_check_timeout_s = data.get(
+            "workspace_check_timeout_s", DEFAULT_WORKSPACE_CHECK_TIMEOUT_S
+        )
+        if type(workspace_check_timeout_s) is not int or workspace_check_timeout_s <= 0:
+            raise ConfigError("'workspace_check_timeout_s' must be a positive integer")
         prompts_dir = _resolve_path(data, "prompts_dir", "prompts", config_dir)
 
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -183,7 +209,9 @@ class Config:
             config_path=config_path,
             db_path=Path(db_path),
             catalog_db_path=Path(catalog_db_path),
-            workspace_root=Path(workspace_root),
+            workspace_root=workspace_root,
+            workspace_checks=workspace_checks,
+            workspace_check_timeout_s=workspace_check_timeout_s,
             prompts_dir=Path(prompts_dir),
             projects=projects,
             models=models,
@@ -208,6 +236,23 @@ def _resolve_path(
         p = (config_dir / p).resolve()
     data[key] = str(p)
     return str(p)
+
+
+def _parse_workspace_checks(block: Any) -> dict[str, tuple[str, ...]]:
+    if not isinstance(block, dict):
+        raise ConfigError("'workspace_checks' must map names to command argument lists")
+    checks = {}
+    for name, argv in block.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
+            raise ConfigError("'workspace_checks' names must be lowercase identifiers")
+        if not isinstance(argv, list) or not argv or any(
+            not isinstance(arg, str) or not arg or "\0" in arg for arg in argv
+        ):
+            raise ConfigError(f"workspace_checks[{name!r}] must be a non-empty list of strings")
+        if not (Path(argv[0]).is_absolute() or "/" not in argv[0]):
+            raise ConfigError(f"workspace_checks[{name!r}] executable must be absolute or on PATH")
+        checks[name] = tuple(argv)
+    return checks
 
 
 def _parse_models(block: Any) -> ModelsConfig:

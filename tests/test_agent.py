@@ -10,8 +10,10 @@ from developer.agent import DeveloperAgent
 
 
 @pytest.fixture
-def harness(temp_config_file):
-    return AgentTestHarness(DeveloperAgent, config_path=str(temp_config_file()))
+def harness(temp_config_file, tmp_path):
+    return AgentTestHarness(
+        DeveloperAgent, config_path=str(temp_config_file({"workspace_root": str(tmp_path)})),
+    )
 
 
 # -- skills --
@@ -362,7 +364,11 @@ async def test_git_commit_handler(harness, git_repo):
     import subprocess as _sub
     _sub.run(["git", "add", "b.txt"], cwd=str(git_repo), check=True)
     result = await harness.call("git_commit", {
-        "cwd": str(git_repo), "message": "add b",
+        "cwd": str(git_repo), "message": "add b", "allow_main": "false",
+    })
+    assert "protected branch" in result["error"]
+    result = await harness.call("git_commit", {
+        "cwd": str(git_repo), "message": "add b", "allow_main": True,
     })
     assert result["message"] == "add b"
     assert result["sha"]
@@ -371,7 +377,7 @@ async def test_git_commit_handler(harness, git_repo):
 @pytest.mark.asyncio
 async def test_git_commit_handler_empty_staging_returns_error(harness, git_repo):
     result = await harness.call("git_commit", {
-        "cwd": str(git_repo), "message": "nothing",
+        "cwd": str(git_repo), "message": "nothing", "allow_main": True,
     })
     assert "error" in result
     assert "no staged" in result["error"].lower()
@@ -639,7 +645,7 @@ async def test_maybe_update_pr_handler_requires_args(harness):
 
 
 @pytest.mark.asyncio
-async def test_maybe_update_pr_handler_delegates_to_pr_review_loop(harness, monkeypatch):
+async def test_maybe_update_pr_handler_delegates_to_pr_review_loop(harness, git_repo, monkeypatch):
     import developer.pr_review_loop as loop_mod
 
     calls = {}
@@ -655,17 +661,17 @@ async def test_maybe_update_pr_handler_delegates_to_pr_review_loop(harness, monk
     monkeypatch.setattr(loop_mod, "maybe_update_pr", fake_maybe_update_pr)
 
     result = await harness.call("maybe_update_pr", {
-        "cwd": "/tmp/somewhere", "branch": "feat/x", "commit_message": "msg",
+        "cwd": str(git_repo), "branch": "feat/x", "commit_message": "msg",
     })
     assert result["pr_number"] == 9
-    assert calls["cwd"] == "/tmp/somewhere"
+    assert calls["cwd"] == str(git_repo.resolve())
     assert calls["branch"] == "feat/x"
     assert calls["kwargs"]["commit_message"] == "msg"
     assert calls["kwargs"]["auto_request_review"] is True
 
 
 @pytest.mark.asyncio
-async def test_maybe_update_pr_handler_surfaces_git_guard_error(harness, monkeypatch):
+async def test_maybe_update_pr_handler_surfaces_git_guard_error(harness, git_repo, monkeypatch):
     import developer.pr_review_loop as loop_mod
     from developer.git_client import GitGuardError
 
@@ -675,7 +681,7 @@ async def test_maybe_update_pr_handler_surfaces_git_guard_error(harness, monkeyp
     monkeypatch.setattr(loop_mod, "maybe_update_pr", fake_maybe_update_pr)
 
     result = await harness.call("maybe_update_pr", {
-        "cwd": "/tmp/somewhere", "branch": "feat/x",
+        "cwd": str(git_repo), "branch": "feat/x",
     })
     assert result == {"error": "branch mismatch"}
 

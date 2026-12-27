@@ -35,10 +35,69 @@ from khonliang_bus import (
 from developer import fr_drafting
 from developer import integration_scan
 from developer import project_ecosystem as _project_ecosystem
+from developer.git_client import GitClient, GitClientError
 from developer.project_store import DEFAULT_PROJECT, ProjectDuplicateError
+from developer.workspaces import WorkspaceError, Workspaces, checked_workspace_root
 
 
 _PAPER_STRUCK_TOPIC = "research.paper.struck"
+
+
+_WORKSPACE_ID = {
+    "type": "string", "required": True, "description": "ID from workspace_create or workspace_list",
+}
+_WORKSPACE_PATH = {
+    "type": "string", "required": True, "description": "Workspace-relative file path",
+}
+_WORKSPACE_SKILLS = {
+    "create": ("Create a host worktree from a registered dev repo", {
+        "repo": {"type": "string", "required": True, "description": "Registered dev_repos slug"},
+        "branch": {"type": "string", "required": True},
+        "base": {"type": "string", "default": "main"},
+    }),
+    "list": ("List host worktrees, optionally filtered by registered repo slug", {
+        "repo": {"type": "string"},
+    }),
+    "remove": ("Remove a host worktree; force is required if dirty", {
+        "workspace": _WORKSPACE_ID,
+        "force": {"type": "boolean", "default": False},
+    }),
+    "read": ("Read up to 512 KiB of UTF-8 text with one-based line numbers", {
+        "workspace": _WORKSPACE_ID,
+        "path": _WORKSPACE_PATH,
+        "start_line": {"type": "integer", "default": 1},
+        "end_line": {"type": "integer", "description": "Inclusive last line"},
+    }),
+    "write": ("Create or overwrite up to 512 KiB of UTF-8 text", {
+        "workspace": _WORKSPACE_ID,
+        "path": _WORKSPACE_PATH,
+        "content": {"type": "string", "required": True},
+    }),
+    "patch": ("Replace exact text only when the occurrence count matches", {
+        "workspace": _WORKSPACE_ID,
+        "path": _WORKSPACE_PATH,
+        "old": {"type": "string", "required": True},
+        "new": {"type": "string", "required": True},
+        "count": {"type": "integer", "default": 1},
+    }),
+    "list_files": ("List workspace-relative files, optionally matching a glob", {
+        "workspace": _WORKSPACE_ID,
+        "glob": {"type": "string", "default": "**/*"},
+    }),
+    "run": ("Run a configured check (by default pytest or act) without a shell. "
+            "For MCP, set mcp_timeout above the check timeout (e.g. 960s for the default).", {
+        "workspace": _WORKSPACE_ID,
+        "check": {"type": "string", "required": True},
+        "extra_args": {
+            "type": "array", "items": {"type": "string"},
+            "description": "pytest: -x, -k <expression>, relative paths; act: -j <job>",
+        },
+    }),
+    "status": ("Get Git status, branch, and ahead/behind for a host worktree", {
+        "workspace": _WORKSPACE_ID,
+    }),
+}
+_WORKSPACE_ARG_TYPES = {"string": str, "integer": int, "boolean": bool, "array": list}
 
 
 # Forward reference — `_parse_json_dict` is defined further down in this
@@ -179,6 +238,28 @@ def workflow_guides() -> list[dict[str, Any]]:
                                "git_pr_commit_push"],
         },
         {
+            "name": "laptop_host_workspace",
+            "summary": "Edit and check a server-hosted worktree from a laptop session",
+            "steps": [
+                {"do": "Create a worktree from a registered dev repo",
+                 "skills": ["workspace_create"]},
+                {"do": "Read and edit files using the returned workspace ID",
+                 "skills": ["workspace_read", "workspace_patch", "workspace_write"]},
+                {"do": "Run the configured act check",
+                 "skills": ["workspace_run"],
+                 "notes": "Pass check=act and set the MCP tool's mcp_timeout "
+                          "above the configured check timeout (default 900s)."},
+                {"do": "Commit explicit paths and push the feature branch",
+                 "skills": ["git_pr_commit_push"],
+                 "notes": "Use the absolute path from workspace_create as cwd; "
+                          "set set_upstream=true when first pushing the branch."},
+                {"do": "Open or update the PR from the clean worktree",
+                 "skills": ["maybe_update_pr"]},
+            ],
+            "related_skills": ["workspace_list", "workspace_list_files",
+                               "workspace_status", "workspace_remove"],
+        },
+        {
             "name": "bug_triage",
             "summary": "File -> triage -> then one of: escalate to FR, "
                        "fix + close, or close as wontfix",
@@ -243,6 +324,10 @@ class DeveloperAgent(BaseAgent):
             WelcomeEntryPoint(
                 skill="prepare_development_handoff",
                 when_to_use="load context (spec + evidence + worktree) for an in-progress milestone",
+            ),
+            WelcomeEntryPoint(
+                skill="workspace_create",
+                when_to_use="create a host-side worktree for editing and checking from a laptop session",
             ),
             WelcomeEntryPoint(
                 skill="git_pr_commit_push",
@@ -1183,8 +1268,10 @@ class DeveloperAgent(BaseAgent):
                                                    "(fr_developer_39a58719). Empty disables the filter; "
                                                    "an unknown id returns ``{fr: null, reason: ...}``"}},
                   since="0.6.0"),
-            # Native git operations (fr_developer_e778b9bf). Each takes a
-            # `cwd` (repo path); destructive ops require explicit flags.
+            *(Skill(f"workspace_{name}", description, params)
+              for name, (description, params) in _WORKSPACE_SKILLS.items()),
+            # Native git operations (fr_developer_e778b9bf). Each takes an
+            # allowlisted `cwd`; destructive ops require explicit flags.
             Skill("git_status", "Working-tree status for a repo",
                   {"cwd": {"type": "string", "required": True}},
                   since="0.5.0"),
@@ -1206,6 +1293,8 @@ class DeveloperAgent(BaseAgent):
             Skill("git_commit", "Commit staged changes",
                   {"cwd": {"type": "string", "required": True},
                    "message": {"type": "string", "required": True},
+                   "allow_main": {"type": "boolean", "default": False,
+                                  "description": "explicitly allow a commit on main or master"},
                    "co_authors": {"type": "string", "default": "",
                                   "description": "comma-separated Name <email> list"},
                    "branch_hint": {"type": "string", "default": "",
@@ -1878,14 +1967,11 @@ class DeveloperAgent(BaseAgent):
         never touches the diff string, so they can't substitute a
         description by accident.
         """
-        from developer.git_client import GitClient, GitClientError
-
-        cwd = str(args.get("cwd") or "").strip()
+        cwd = args.get("cwd", "")
         if not cwd:
             return {"error": "cwd is required"}
-
-        client = GitClient(cwd)
         try:
+            client = self._git_client(cwd)
             diff = client.diff_staged()
         except GitClientError as e:
             await self._safe_report_gap("review_staged_diff", str(e))
@@ -2034,11 +2120,8 @@ class DeveloperAgent(BaseAgent):
         # "false" / "0" as truthy and would fire bus fetches unintended.
         include_live = _bool_arg(args, "include_live", default=True)
 
-        # Resolve the starting dir: explicit arg wins. Otherwise prefer a
-        # configured REPO path — workspace_root is the parent directory
-        # containing repos, not a repo itself, so walking up from there
-        # won't find a pyproject (→ project='unknown'). Falls back to cwd
-        # when no developer-project repo is configured.
+        # Resolve the starting dir: explicit arg wins. Otherwise prefer the
+        # configured developer repo, falling back to cwd if it is not configured.
         if start_dir_arg:
             start_dir = Path(start_dir_arg)
         else:
@@ -3560,7 +3643,6 @@ class DeveloperAgent(BaseAgent):
     @handler("create_session_checkpoint")
     async def handle_create_session_checkpoint(self, args):
         """Create a compact checkpoint for cache-aware session exit/resume."""
-        from developer.git_client import GitClient, GitClientError
         from developer.session_checkpoint import build_session_checkpoint
 
         unknown = set(args) - self._CREATE_SESSION_CHECKPOINT_ARGS
@@ -3637,7 +3719,6 @@ class DeveloperAgent(BaseAgent):
     @handler("resume_session_checkpoint")
     async def handle_resume_session_checkpoint(self, args):
         """Build a compact launch briefing from a prior checkpoint."""
-        from developer.git_client import GitClient, GitClientError
         from developer.session_checkpoint import build_resume_briefing
 
         cwd = args.get("cwd", "")
@@ -3789,7 +3870,6 @@ class DeveloperAgent(BaseAgent):
         whole aggregate — one broken registration shouldn't hide the
         status of every other repo.
         """
-        from developer.git_client import GitClient, GitClientError
 
         scope = _parse_paths(args.get("scope")) or None
         repos = self.pipeline.dev_repos.list(scope=scope)
@@ -4441,14 +4521,83 @@ class DeveloperAgent(BaseAgent):
             # Not connected to bus — handler still returns the error dict
             pass
 
+    async def _workspace(self, action: str, args: dict) -> dict:
+        _, params = _WORKSPACE_SKILLS[action]
+        if unknown := args.keys() - params.keys():
+            return {"error": f"unexpected argument: {sorted(unknown)[0]}"}
+        for key, spec in params.items():
+            if key not in args:
+                if spec.get("required"):
+                    return {"error": f"{key} is required"}
+                continue
+            value = args[key]
+            if type(value) is not _WORKSPACE_ARG_TYPES[spec["type"]]:
+                return {"error": f"{key} must be of type {spec['type']}"}
+            if spec["type"] == "array" and any(type(item) is not str for item in value):
+                return {"error": f"{key} must contain only strings"}
+        pipeline = self.pipeline
+        workspaces = Workspaces(pipeline.config, pipeline.dev_repos.list())
+        try:
+            if action == "run":
+                return await workspaces.run(**args)
+            return await asyncio.to_thread(getattr(workspaces, action), **args)
+        except (OSError, WorkspaceError, GitClientError) as exc:
+            return {"error": str(exc)}
+
+    @handler("workspace_create")
+    async def handle_workspace_create(self, args):
+        return await self._workspace("create", args)
+
+    @handler("workspace_list")
+    async def handle_workspace_list(self, args):
+        return await self._workspace("list", args)
+
+    @handler("workspace_remove")
+    async def handle_workspace_remove(self, args):
+        return await self._workspace("remove", args)
+
+    @handler("workspace_read")
+    async def handle_workspace_read(self, args):
+        return await self._workspace("read", args)
+
+    @handler("workspace_write")
+    async def handle_workspace_write(self, args):
+        return await self._workspace("write", args)
+
+    @handler("workspace_patch")
+    async def handle_workspace_patch(self, args):
+        return await self._workspace("patch", args)
+
+    @handler("workspace_list_files")
+    async def handle_workspace_list_files(self, args):
+        return await self._workspace("list_files", args)
+
+    @handler("workspace_run")
+    async def handle_workspace_run(self, args):
+        return await self._workspace("run", args)
+
+    @handler("workspace_status")
+    async def handle_workspace_status(self, args):
+        return await self._workspace("status", args)
+
+    def _git_client(self, cwd: str) -> GitClient:
+        pipeline = self.pipeline
+        roots = [Path(repo.repo_path) for repo in pipeline.dev_repos.list()]
+        try:
+            roots.append(checked_workspace_root(pipeline.config.workspace_root))
+        except (FileNotFoundError, WorkspaceError):
+            # An unprovisioned or invalid workspace root never grants access;
+            # registered repo operations can still be used independently.
+            pass
+        return GitClient(cwd, allowed_roots=roots)
+
     @handler("git_status")
     async def handle_git_status(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         if not cwd:
             return {"error": "cwd is required"}
         try:
-            s = GitClient(cwd).status()
+            s = self._git_client(cwd).status()
         except GitClientError as e:
             await self._safe_report_gap("git_status", str(e))
             return {"error": str(e)}
@@ -4606,7 +4755,6 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_log")
     async def handle_git_log(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         if not cwd:
             return {"error": "cwd is required"}
@@ -4618,7 +4766,7 @@ class DeveloperAgent(BaseAgent):
         except (TypeError, ValueError):
             limit = 20
         try:
-            commits = GitClient(cwd).log(
+            commits = self._git_client(cwd).log(
                 ref=args.get("ref", "HEAD"),
                 limit=limit,
             )
@@ -4641,13 +4789,12 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_diff")
     async def handle_git_diff(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         if not cwd:
             return {"error": "cwd is required"}
         ref_b = args.get("ref_b") or None
         try:
-            diff = GitClient(cwd).diff(
+            diff = self._git_client(cwd).diff(
                 ref_a=args.get("ref_a", "HEAD"),
                 ref_b=ref_b,
             )
@@ -4658,12 +4805,11 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_branches")
     async def handle_git_branches(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         if not cwd:
             return {"error": "cwd is required"}
         try:
-            branches = GitClient(cwd).list_branches(
+            branches = self._git_client(cwd).list_branches(
                 local=_bool_arg(args, "local", default=True),
                 remote=_bool_arg(args, "remote", default=False),
             )
@@ -4681,7 +4827,6 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_commit")
     async def handle_git_commit(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         message = args.get("message", "")
         if not cwd or not message:
@@ -4692,10 +4837,11 @@ class DeveloperAgent(BaseAgent):
         else:
             co_authors = [c.strip() for c in str(co_raw).split(",") if c.strip()]
         try:
-            commit = GitClient(cwd).commit(
+            commit = self._git_client(cwd).commit(
                 message=message,
                 co_authors=co_authors or None,
                 branch_hint=str(args.get("branch_hint", "") or ""),
+                allow_main=_bool_arg(args, "allow_main", default=False),
             )
         except GitClientError as e:
             await self._safe_report_gap("git_commit", str(e))
@@ -4708,13 +4854,12 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_stage")
     async def handle_git_stage(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         paths = _parse_paths(args.get("paths", []))
         if not cwd or not paths:
             return {"error": "cwd and paths are required"}
         try:
-            staged = GitClient(cwd).stage(
+            staged = self._git_client(cwd).stage(
                 paths,
                 # ``_bool_arg`` is the safe parser at the bus boundary —
                 # naive ``bool("false")`` is True, which would silently
@@ -4728,13 +4873,12 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_unstage")
     async def handle_git_unstage(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         paths = _parse_paths(args.get("paths", []))
         if not cwd or not paths:
             return {"error": "cwd and paths are required"}
         try:
-            unstaged = GitClient(cwd).unstage(paths)
+            unstaged = self._git_client(cwd).unstage(paths)
         except GitClientError as e:
             await self._safe_report_gap("git_unstage", str(e))
             return {"error": str(e)}
@@ -4742,13 +4886,12 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_checkout")
     async def handle_git_checkout(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         ref = args.get("ref", "")
         if not cwd or not ref:
             return {"error": "cwd and ref are required"}
         try:
-            branch = GitClient(cwd).checkout(
+            branch = self._git_client(cwd).checkout(
                 ref,
                 new_branch=_bool_arg(args, "new_branch", default=False),
             )
@@ -4759,13 +4902,12 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_create_branch")
     async def handle_git_create_branch(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         name = args.get("name", "")
         if not cwd or not name:
             return {"error": "cwd and name are required"}
         try:
-            branch = GitClient(cwd).create_branch(
+            branch = self._git_client(cwd).create_branch(
                 name,
                 base=args.get("base") or None,
             )
@@ -4776,7 +4918,6 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_delete_branch")
     async def handle_git_delete_branch(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         name = args.get("name", "")
         if not cwd or not name:
@@ -4786,7 +4927,7 @@ class DeveloperAgent(BaseAgent):
         # callers. ``_bool_arg`` is the safe parser at the bus boundary.
         force = _bool_arg(args, "force", default=False)
         try:
-            branch = GitClient(cwd).delete_branch(name, force=force)
+            branch = self._git_client(cwd).delete_branch(name, force=force)
         except GitClientError as e:
             await self._safe_report_gap("git_delete_branch", str(e))
             return {"error": str(e)}
@@ -4794,12 +4935,11 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_fetch")
     async def handle_git_fetch(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         if not cwd:
             return {"error": "cwd is required"}
         try:
-            remote = GitClient(cwd).fetch(remote=args.get("remote") or "origin")
+            remote = self._git_client(cwd).fetch(remote=args.get("remote") or "origin")
         except GitClientError as e:
             await self._safe_report_gap("git_fetch", str(e))
             return {"error": str(e)}
@@ -4807,12 +4947,11 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_pull")
     async def handle_git_pull(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         if not cwd:
             return {"error": "cwd is required"}
         try:
-            branch = GitClient(cwd).pull(
+            branch = self._git_client(cwd).pull(
                 remote=args.get("remote") or None,
                 branch=args.get("branch") or None,
                 ff_only=_bool_arg(args, "ff_only", default=True),
@@ -4824,12 +4963,11 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_push")
     async def handle_git_push(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         if not cwd:
             return {"error": "cwd is required"}
         try:
-            client = GitClient(cwd)
+            client = self._git_client(cwd)
             branch = args.get("branch") or None
             if branch is None and client.current_branch() == "HEAD":
                 return {"error": "cannot push detached HEAD without an explicit branch"}
@@ -4851,7 +4989,6 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_pr_commit_push")
     async def handle_git_pr_commit_push(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         branch = args.get("branch", "")
         message = args.get("message", "")
@@ -4864,7 +5001,7 @@ class DeveloperAgent(BaseAgent):
         else:
             co_authors = [c.strip() for c in str(co_raw).split(",") if c.strip()]
         try:
-            result = GitClient(cwd).pr_commit_push(
+            result = self._git_client(cwd).pr_commit_push(
                 branch=branch,
                 message=message,
                 paths=paths,
@@ -4897,7 +5034,6 @@ class DeveloperAgent(BaseAgent):
 
     @handler("maybe_update_pr")
     async def handle_maybe_update_pr(self, args):
-        from developer.git_client import GitClientError
         from developer.github_client import GithubClientError
         from developer.pr_review_loop import PrReviewLoopError, maybe_update_pr
 
@@ -4906,14 +5042,16 @@ class DeveloperAgent(BaseAgent):
         if not cwd or not branch:
             return {"error": "cwd and branch are required"}
         try:
+            git = self._git_client(cwd)
             result = await maybe_update_pr(
-                cwd,
+                str(git.cwd),
                 branch,
                 commit_message=str(args.get("commit_message", "") or ""),
                 auto_request_review=_bool_arg(args, "auto_request_review", default=True),
                 remote=args.get("remote") or "origin",
                 base=args.get("base") or "main",
                 pr_body=str(args.get("pr_body", "") or ""),
+                git_client=git,
             )
         except (GitClientError, GithubClientError, PrReviewLoopError) as e:
             await self._safe_report_gap("maybe_update_pr", str(e))
@@ -4942,13 +5080,12 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_show")
     async def handle_git_show(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         ref = args.get("ref", "")
         if not cwd or not ref:
             return {"error": "cwd and ref are required"}
         try:
-            commit = GitClient(cwd).show(ref)
+            commit = self._git_client(cwd).show(ref)
         except GitClientError as e:
             await self._safe_report_gap("git_show", str(e))
             return {"error": str(e)}
@@ -4963,13 +5100,12 @@ class DeveloperAgent(BaseAgent):
 
     @handler("git_rev_parse")
     async def handle_git_rev_parse(self, args):
-        from developer.git_client import GitClient, GitClientError
         cwd = args.get("cwd", "")
         ref = args.get("ref", "")
         if not cwd or not ref:
             return {"error": "cwd and ref are required"}
         try:
-            sha = GitClient(cwd).rev_parse(ref)
+            sha = self._git_client(cwd).rev_parse(ref)
         except GitClientError as e:
             await self._safe_report_gap("git_rev_parse", str(e))
             return {"error": str(e)}
@@ -5049,7 +5185,6 @@ class DeveloperAgent(BaseAgent):
         round 2 on PR #92), so passing 2.0 here bounds the actual worst
         case at ~7s, not the naively-expected 5s.
         """
-        from developer.git_client import GitClient, GitClientError
 
         try:
             short_sha = GitClient(cwd).rev_parse("HEAD")[:12]

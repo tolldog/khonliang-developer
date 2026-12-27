@@ -4,8 +4,8 @@
 # The actual config.yaml is git-ignored because it contains absolute,
 # machine-specific paths. Only this example template is committed.
 #
-# All path fields below are resolved against this file's directory at
-# load time by `developer.config.Config.load`. Architectural isolation:
+# Relative paths (except workspace_root) are resolved against this file's
+# directory at load time. Architectural isolation:
 # `db_path` MUST point at developer's own SQLite file. The pipeline
 # refuses to start if any store opens a different DB.
 
@@ -15,7 +15,17 @@ db_path: data/developer.db
 # KnowledgeStore/TripleStore/DigestStore isolation guard in pipeline.py).
 # Defaults to a file alongside db_path when omitted.
 catalog_db_path: data/developer_catalog.db
-workspace_root: /path/to/dev
+# Dedicated absolute directory for linked worktrees, owned and writable by
+# the developer agent user. Git skills also accept registered dev repo paths.
+workspace_root: /opt/khonliang/workspaces
+# Optional operator-only command allowlist; replaces the defaults when set.
+# Fixed argument lists, with no shell. {workspace_python} uses the worktree
+# venv if present, otherwise python3 from PATH. Checks run repository code
+# as the agent user, not in a sandbox; only register trusted repos.
+workspace_checks:
+  pytest: ["{workspace_python}", "-m", "pytest", "-q"]
+  act: ["act-pretest", "-j", "test"]
+workspace_check_timeout_s: 900
 prompts_dir: prompts
 
 # Projects developer manages. Each entry needs an absolute `repo` path
