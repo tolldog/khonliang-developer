@@ -381,6 +381,21 @@ class ProjectStore:
         self._put(project)
         return project
 
+    def add_repo(self, slug: str, repo: RepoRef) -> Project:
+        """Append a checkout to an existing project unless its path is already present."""
+        project = self.get(slug)
+        if project is None:
+            raise ValueError(f"project {slug!r} does not exist")
+
+        ref, = _normalize_repos([repo])
+        path = ref.path.strip()
+        if any(existing.path == path for existing in project.repos):
+            return project
+
+        project.repos.append(ref if ref.path == path else RepoRef(path, ref.role, ref.install_name))
+        self._put(project)
+        return project
+
     def get(self, slug: str) -> Optional[Project]:
         """Return the project with the given slug, or ``None`` if absent.
 
