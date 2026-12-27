@@ -185,6 +185,24 @@ def test_saturation_dismissing_change_request_clears_it():
     assert res.findings == []
 
 
+@pytest.mark.parametrize(
+    ("latest_state", "status_before_dismissal"),
+    [("CHANGES_REQUESTED", SATURATION_OPEN_FINDINGS), ("APPROVED", SATURATION_CLEAN)],
+)
+def test_saturation_dismissed_latest_review_does_not_revive_older_request(
+    latest_state, status_before_dismissal,
+):
+    latest = _review(4, "h2", "2026-05-30T12:30:00Z", state=latest_state, reviewer="a")
+    c = FakeClient([
+        _review(3, "h1", "2026-05-30T12:00:00Z", state="CHANGES_REQUESTED", reviewer="a"),
+        latest,
+    ])
+    assert asyncio.run(detect_saturation(c, REPO, 1)).status == status_before_dismissal
+
+    latest.state = "DISMISSED"
+    assert asyncio.run(detect_saturation(c, REPO, 1)).status == SATURATION_CLEAN
+
+
 def test_saturation_push_does_not_clear_changes_requested():
     c = FakeClient([
         _review(3, "h1", "2026-05-30T12:00:00Z", state="CHANGES_REQUESTED", reviewer="a"),

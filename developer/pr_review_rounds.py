@@ -123,9 +123,10 @@ async def detect_saturation(
 ) -> SaturationResult:
     """Classify the review state of the current head, per reviewer.
 
-    A CHANGES_REQUESTED review blocks across pushes until that reviewer
-    approves or the review is dismissed. COMMENTED reviews do not change
-    the formal decision, regardless of their inline comments.
+    Only each reviewer's latest APPROVED, CHANGES_REQUESTED, or DISMISSED
+    review determines whether they block across pushes. CHANGES_REQUESTED
+    blocks; APPROVED and DISMISSED clear the block without reviving older
+    decisions. COMMENTED reviews do not change the formal decision.
 
     - ``open_findings``: some reviewer has an outstanding change request,
       or their latest review on ``head_sha`` has inline comments.
@@ -149,7 +150,7 @@ async def detect_saturation(
     for r in ordered:
         if r.state == "CHANGES_REQUESTED":
             change_requesters.add(r.reviewer)
-        elif r.state == "APPROVED":
+        elif r.state in ("APPROVED", "DISMISSED"):
             change_requesters.discard(r.reviewer)
 
         if r.commit_id == head_sha:
