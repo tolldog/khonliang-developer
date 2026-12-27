@@ -203,7 +203,7 @@ class GitClient:
 
     def _require_allowed(self, path: Path) -> None:
         if self._allowed_roots is not None and not any(
-            path.is_relative_to(root) for root in self._allowed_roots
+            root != root.parent and path.is_relative_to(root) for root in self._allowed_roots
         ):
             raise GitGuardError("cwd_not_allowed")
 
@@ -230,6 +230,10 @@ class GitClient:
                 raise GitNotFoundError(f"not a git repository: {self.cwd}") from e
             except NoSuchPathError as e:
                 raise GitNotFoundError(f"path does not exist: {self.cwd}") from e
+            # Working-directory Git skills are worktree-only. Reject a bare
+            # repo before invoking its Git commands or trusting its config.
+            if self._allowed_roots is not None and repo.bare:
+                raise GitGuardError("cwd_not_allowed")
             # Trust this working tree for every git command issued through the
             # repo. The deployed agent runs as a service user (`khonliang`) while
             # the repos it operates on are owned by the developer's login user, so
@@ -255,12 +259,23 @@ class GitClient:
             # A cwd inside the boundary must not discover a Git repo above it.
             self._require_allowed(repo_root)
             repo.git.update_environment(
-                GIT_CONFIG_COUNT="1",
+                GIT_CONFIG_COUNT="2",
                 GIT_CONFIG_KEY_0="safe.directory",
                 GIT_CONFIG_VALUE_0=str(repo_root),
+                GIT_CONFIG_KEY_1="safe.bareRepository",
+                GIT_CONFIG_VALUE_1="explicit",
             )
             self._repo = repo
         return self._repo
+
+    def require_worktree_root(self) -> Path:
+        """Require an existing, non-bare checkout rooted at the requested cwd."""
+        if self.cwd == self.cwd.parent:
+            raise GitGuardError("repo_path must not be the filesystem root")
+        repo = self._get_repo()
+        if repo.bare or Path(repo.working_tree_dir).resolve() != self.cwd:
+            raise GitGuardError("repo_path must be the root of an existing non-bare Git worktree")
+        return self.cwd
 
     # ------------------------------------------------------------------
     # Introspection — safe, read-only

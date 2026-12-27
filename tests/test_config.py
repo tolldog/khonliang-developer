@@ -31,7 +31,7 @@ def test_load_resolves_relative_paths_against_config_dir(tmp_path, monkeypatch):
         yaml.safe_dump(
             {
                 "db_path": "data/developer.db",
-                "workspace_root": str(tmp_path),
+                "workspace_root": "..",
                 "prompts_dir": "prompts",
                 "projects": {
                     "developer": {"repo": str(tmp_path), "specs_dir": "specs"}
@@ -62,12 +62,8 @@ def test_load_resolves_relative_paths_against_config_dir(tmp_path, monkeypatch):
 
 
 def test_workspace_config_defaults(temp_config_file):
-    path = temp_config_file()
-    data = yaml.safe_load(path.read_text())
-    del data["workspace_root"]
-    path.write_text(yaml.safe_dump(data))
-    config = Config.load(path)
-    assert config.workspace_root == Path("/opt/khonliang/workspaces")
+    config = Config.load(temp_config_file())
+    assert config.host_workspace_root == Path("/opt/khonliang/workspaces")
     assert config.workspace_checks == {
         "pytest": ("{workspace_python}", "-m", "pytest", "-q"),
         "act": ("act-pretest", "-j", "test"),
@@ -76,7 +72,7 @@ def test_workspace_config_defaults(temp_config_file):
 
 
 @pytest.mark.parametrize(("overrides", "key"), [
-    ({"workspace_root": "../workspaces"}, "workspace_root"),
+    ({"host_workspace_root": "../workspaces"}, "host_workspace_root"),
     ({"workspace_checks": {"lint": "echo not-an-argv"}}, "workspace_checks"),
     ({"workspace_checks": {"lint": ["./workspace-script"]}}, "workspace_checks"),
     ({"workspace_check_timeout_s": True}, "workspace_check_timeout_s"),

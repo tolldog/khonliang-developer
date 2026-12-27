@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 _MAX_TEXT_BYTES = 512 * 1024
 _OUTPUT_TAIL_BYTES = 20_000
+_CHECK_DRAIN_TIMEOUT_S = 0.25
 _REPO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _ACT_JOB = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]*")
 
@@ -34,9 +35,9 @@ class WorkspaceError(ValueError):
     """A workspace operation could not be completed."""
 
 
-def checked_workspace_root(root: Path, *, create: bool = False) -> Path:
-    if not root.is_absolute():
-        raise WorkspaceError("workspace_root must be absolute")
+def checked_host_workspace_root(root: Path, *, create: bool = False) -> Path:
+    if not root.is_absolute() or root == root.parent:
+        raise WorkspaceError("host_workspace_root must be absolute and not the filesystem root")
     try:
         if create:
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -44,10 +45,10 @@ def checked_workspace_root(root: Path, *, create: bool = False) -> Path:
     except FileNotFoundError:
         raise
     except OSError as exc:
-        raise WorkspaceError(f"cannot access workspace_root: {exc}") from exc
+        raise WorkspaceError(f"cannot access host_workspace_root: {exc}") from exc
     if (root.resolve() != root or not stat.S_ISDIR(info.st_mode)
             or info.st_uid != os.geteuid() or not os.access(root, os.W_OK | os.X_OK)):
-        raise WorkspaceError("workspace_root must be a directory owned and writable by the agent user")
+        raise WorkspaceError("host_workspace_root must be a directory owned and writable by the agent user")
     return root
 
 
@@ -65,13 +66,15 @@ def _resolve(path: Path) -> Path:
         raise WorkspaceError(f"cannot resolve path: {exc}") from exc
 
 
-def _file_path(root: Path, raw: str) -> Path:
+def _file_path(root: Path, raw: str, *, writing: bool = False) -> Path:
     relative = _relative(raw)
     candidate = _resolve(root / relative)
     if not candidate.is_relative_to(root):
         raise WorkspaceError("path escapes workspace")
-    if any(part.casefold() == ".git" for part in (*relative.parts, *candidate.relative_to(root).parts)):
-        raise WorkspaceError("access to .git is not allowed")
+    blocked = {".git", ".actrc"} if writing else {".git"}
+    for part in (*relative.parts, *candidate.relative_to(root).parts):
+        if part.casefold() in blocked:
+            raise WorkspaceError(f"access to {part} is not allowed")
     return candidate
 
 
@@ -127,7 +130,8 @@ def _git(path: Path, *args: str, optional: bool = False) -> str | None:
         env.pop(key, None)
     try:
         result = subprocess.run(
-            ["git", "-c", f"safe.directory={path}", "-c", "core.hooksPath=/dev/null", *args],
+            ["git", "-c", f"safe.directory={path}", "-c", "safe.bareRepository=explicit",
+             "-c", "core.hooksPath=/dev/null", *args],
             cwd=path, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
         )
     except subprocess.TimeoutExpired:
@@ -200,7 +204,7 @@ class Workspaces:
         if len(relative.parts) != 2 or relative.as_posix() != workspace:
             raise WorkspaceError("workspace must be the ID returned by workspace_create or workspace_list")
         repo = self._repo(relative.parts[0])
-        root = checked_workspace_root(self.config.workspace_root)
+        root = checked_host_workspace_root(self.config.host_workspace_root)
         for entry in self._entries(root, repo):
             if entry["workspace"] == workspace:
                 return repo, Path(entry["path"])
@@ -208,7 +212,7 @@ class Workspaces:
 
     def create(self, repo: str, branch: str, base: str = "main") -> dict:
         registered = self._repo(repo)
-        source = Path(registered.repo_path).resolve()
+        source = GitClient(registered.repo_path).require_worktree_root()
         if _git(source, "check-ref-format", "--branch", branch) != f"{branch}\n":
             raise WorkspaceError("branch must be a literal Git branch name")
         base_ref = f"refs/remotes/origin/{base}"
@@ -217,7 +221,7 @@ class Workspaces:
         slug = quote(branch, safe="")
         if len(slug) > 255:
             raise WorkspaceError("branch slug exceeds the filesystem name limit")
-        root = checked_workspace_root(self.config.workspace_root, create=True)
+        root = checked_host_workspace_root(self.config.host_workspace_root, create=True)
         path = root / repo / slug
         if _resolve(path) != path:
             raise WorkspaceError("workspace destination cannot traverse a symlink")
@@ -247,7 +251,7 @@ class Workspaces:
     def list(self, repo: str | None = None) -> dict:
         repos = [self._repo(repo)] if repo is not None else self.repos.values()
         try:
-            root = checked_workspace_root(self.config.workspace_root)
+            root = checked_host_workspace_root(self.config.host_workspace_root)
         except FileNotFoundError:
             return {"workspaces": []}
         entries = [entry for registered in repos if Path(registered.repo_path).is_dir()
@@ -275,14 +279,14 @@ class Workspaces:
     def write(self, workspace: str, path: str, content: str) -> dict:
         data = _text_bytes(content)
         _, root = self._find(workspace)
-        _write_text(_file_path(root, path), data)
+        _write_text(_file_path(root, path, writing=True), data)
         return {"path": path, "bytes_written": len(data)}
 
     def patch(self, workspace: str, path: str, old: str, new: str, count: int = 1) -> dict:
         if not old or count < 1:
             raise WorkspaceError("old must not be empty and count must be a positive integer")
         _, root = self._find(workspace)
-        resolved = _file_path(root, path)
+        resolved = _file_path(root, path, writing=True)
         content = _read_text(resolved)
         occurrences = content.count(old)
         if occurrences != count:
@@ -318,6 +322,8 @@ class Workspaces:
         if command is None:
             raise WorkspaceError(f"check {check!r} is not allowlisted")
         _, root = self._find(workspace)
+        if check == "act" and os.path.lexists(root / ".actrc"):
+            raise WorkspaceError("act check refused because the workspace contains .actrc")
         extra = _check_args(root, check, extra_args)
         env = {key: os.environ[key] for key in ("HOME", "LANG", "LC_ALL", "PATH") if key in os.environ}
         # Resolve executables on a PATH of absolute entries only: a relative
@@ -370,7 +376,14 @@ class Workspaces:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            await collect()
+            try:
+                await asyncio.wait_for(collect(), _CHECK_DRAIN_TIMEOUT_S)
+            except TimeoutError:
+                pass
+            finally:
+                # A descendant may have detached before the group was killed,
+                # keeping stdout open. asyncio Process has no public close().
+                process._transport.close()
             if isinstance(exc, asyncio.CancelledError):
                 raise
             code, timed_out = 124, True

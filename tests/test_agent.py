@@ -12,7 +12,7 @@ from developer.agent import DeveloperAgent
 @pytest.fixture
 def harness(temp_config_file, tmp_path):
     return AgentTestHarness(
-        DeveloperAgent, config_path=str(temp_config_file({"workspace_root": str(tmp_path)})),
+        DeveloperAgent, config_path=str(temp_config_file({"host_workspace_root": str(tmp_path)})),
     )
 
 
@@ -5046,10 +5046,10 @@ async def test_git_status_all_aggregates_registered_repos(harness, git_repo):
 
 
 @pytest.mark.asyncio
-async def test_git_status_all_reports_error_for_broken_repo(harness, tmp_path):
-    broken = tmp_path / "not_a_repo"
-    broken.mkdir()
-    await harness.call("dev_repos_register", {"project": "broken", "repo_path": str(broken)})
+async def test_git_status_all_reports_error_for_broken_repo(harness, git_repo):
+    registered = await harness.call("dev_repos_register", {"project": "broken", "repo_path": str(git_repo)})
+    assert "error" not in registered
+    git_repo.rename(git_repo.with_name("moved_repo"))
 
     result = await harness.call("git_status_all", {})
     assert result["count"] == 1

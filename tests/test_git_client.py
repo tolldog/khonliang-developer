@@ -102,9 +102,11 @@ def test_get_repo_injects_safe_directory(client, repo_path):
     the repo via safe.directory, so the service user (khonliang) isn't refused a
     login-user-owned repo as 'dubious ownership'. Scoped to the repo, not '*'."""
     env = client._get_repo().git.environment()
-    assert env.get("GIT_CONFIG_COUNT") == "1"
+    assert env.get("GIT_CONFIG_COUNT") == "2"
     assert env.get("GIT_CONFIG_KEY_0") == "safe.directory"
     assert env.get("GIT_CONFIG_VALUE_0") == str(repo_path.resolve())
+    assert env.get("GIT_CONFIG_KEY_1") == "safe.bareRepository"
+    assert env.get("GIT_CONFIG_VALUE_1") == "explicit"
 
 
 def test_safe_directory_is_repo_root_even_from_subdir(repo_path):

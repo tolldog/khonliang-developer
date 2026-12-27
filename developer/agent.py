@@ -37,7 +37,7 @@ from developer import integration_scan
 from developer import project_ecosystem as _project_ecosystem
 from developer.git_client import GitClient, GitClientError
 from developer.project_store import DEFAULT_PROJECT, ProjectDuplicateError
-from developer.workspaces import WorkspaceError, Workspaces, checked_workspace_root
+from developer.workspaces import WorkspaceError, Workspaces, checked_host_workspace_root
 
 
 _PAPER_STRUCK_TOPIC = "research.paper.struck"
@@ -1575,7 +1575,8 @@ class DeveloperAgent(BaseAgent):
                   "(distinct from researcher's ingestion-focused repo registry).",
                   {"project": {"type": "string", "required": True,
                                "description": "canonical project slug"},
-                   "repo_path": {"type": "string", "required": True},
+                   "repo_path": {"type": "string", "required": True,
+                                 "description": "root of an existing non-bare Git checkout"},
                    "default_branch": {"type": "string", "default": "main"},
                    "remote_url": {"type": "string", "default": ""},
                    "test_command": {"type": "string", "default": ""},
@@ -3665,7 +3666,7 @@ class DeveloperAgent(BaseAgent):
             if fr is None:
                 return {"error": f"unknown FR id: {fr_id}"}
         try:
-            git = GitClient(cwd)
+            git = self._git_client(cwd)
             status = git.status()
             head_sha = git.rev_parse("HEAD")
         except GitClientError as e:
@@ -3730,7 +3731,7 @@ class DeveloperAgent(BaseAgent):
         if "error" in checkpoint:
             return checkpoint
         try:
-            git = GitClient(cwd)
+            git = self._git_client(cwd)
             status = git.status()
             head_sha = git.rev_parse("HEAD")
         except GitClientError as e:
@@ -3813,9 +3814,13 @@ class DeveloperAgent(BaseAgent):
         if not repo_path:
             return {"error": "repo_path is required"}
         try:
+            root = GitClient(Path(repo_path).expanduser()).require_worktree_root()
+        except (OSError, ValueError, RuntimeError) as e:
+            return {"error": f"invalid argument: {e}"}
+        try:
             repo = self.pipeline.dev_repos.register(
                 project,
-                repo_path,
+                str(root),
                 default_branch=str(args.get("default_branch") or "main").strip() or "main",
                 remote_url=str(args.get("remote_url") or "").strip(),
                 test_command=str(args.get("test_command") or "").strip(),
@@ -3877,7 +3882,8 @@ class DeveloperAgent(BaseAgent):
         for repo in repos:
             entry: dict[str, Any] = {"project": repo.project, "repo_path": repo.repo_path}
             try:
-                s = GitClient(repo.repo_path).status()
+                repo_path = Path(repo.repo_path)
+                s = GitClient(repo_path, allowed_roots=(repo_path,)).status()
             except GitClientError as e:
                 entry["error"] = str(e)
             else:
@@ -4584,7 +4590,7 @@ class DeveloperAgent(BaseAgent):
         pipeline = self.pipeline
         roots = [Path(repo.repo_path) for repo in pipeline.dev_repos.list()]
         try:
-            roots.append(checked_workspace_root(pipeline.config.workspace_root))
+            roots.append(checked_host_workspace_root(pipeline.config.host_workspace_root))
         except (FileNotFoundError, WorkspaceError):
             # An unprovisioned or invalid workspace root never grants access;
             # registered repo operations can still be used independently.
@@ -5187,7 +5193,7 @@ class DeveloperAgent(BaseAgent):
         """
 
         try:
-            short_sha = GitClient(cwd).rev_parse("HEAD")[:12]
+            short_sha = self._git_client(cwd).rev_parse("HEAD")[:12]
         except GitClientError:
             short_sha = "unknown"
 

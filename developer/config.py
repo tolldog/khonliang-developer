@@ -27,7 +27,7 @@ class ConfigError(ValueError):
     """Raised when the developer config file is structurally invalid."""
 
 
-DEFAULT_WORKSPACE_ROOT = Path("/opt/khonliang/workspaces")
+DEFAULT_HOST_WORKSPACE_ROOT = Path("/opt/khonliang/workspaces")
 DEFAULT_WORKSPACE_CHECK_TIMEOUT_S = 900
 
 
@@ -98,7 +98,7 @@ class Config:
 
     Construct via :meth:`Config.load`. All path fields are absolute after
     loading. Relative paths are resolved against the config-file's directory
-    except for ``workspace_root``, which must be specified as an absolute path.
+    except for ``host_workspace_root``, which must be an absolute path.
     """
 
     config_path: Path
@@ -111,6 +111,7 @@ class Config:
     bus: BusConfig
     researcher_mcp: ResearcherMCPConfig
     raw: dict[str, Any]  # original (resolved) dict — preserved for downstream consumers
+    host_workspace_root: Path = DEFAULT_HOST_WORKSPACE_ROOT
     workspace_checks: dict[str, tuple[str, ...]] = field(default_factory=_default_workspace_checks)
     workspace_check_timeout_s: int = DEFAULT_WORKSPACE_CHECK_TIMEOUT_S
 
@@ -153,12 +154,13 @@ class Config:
             str(Path(db_path).parent / "developer_catalog.db"),
             config_dir,
         )
-        raw_workspace_root = data.get("workspace_root", str(DEFAULT_WORKSPACE_ROOT))
-        if (not isinstance(raw_workspace_root, str) or "\0" in raw_workspace_root
-                or not Path(raw_workspace_root).is_absolute()):
-            raise ConfigError("'workspace_root' must be an absolute path")
-        workspace_root = Path(raw_workspace_root).resolve()
-        data["workspace_root"] = str(workspace_root)
+        workspace_root = _resolve_path(data, "workspace_root", str(config_dir.parent), config_dir)
+        raw_host_root = data.get("host_workspace_root", str(DEFAULT_HOST_WORKSPACE_ROOT))
+        if (not isinstance(raw_host_root, str) or "\0" in raw_host_root
+                or not Path(raw_host_root).is_absolute()):
+            raise ConfigError("'host_workspace_root' must be an absolute path")
+        host_workspace_root = Path(raw_host_root).resolve()
+        data["host_workspace_root"] = str(host_workspace_root)
         workspace_checks = (
             _parse_workspace_checks(data["workspace_checks"])
             if "workspace_checks" in data else _default_workspace_checks()
@@ -209,7 +211,8 @@ class Config:
             config_path=config_path,
             db_path=Path(db_path),
             catalog_db_path=Path(catalog_db_path),
-            workspace_root=workspace_root,
+            workspace_root=Path(workspace_root),
+            host_workspace_root=host_workspace_root,
             workspace_checks=workspace_checks,
             workspace_check_timeout_s=workspace_check_timeout_s,
             prompts_dir=Path(prompts_dir),

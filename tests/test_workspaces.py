@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -39,7 +40,7 @@ def local_repos(tmp_path):
 def harness_factory(temp_config_file, tmp_path, local_repos):
     async def make(**settings):
         harness = AgentTestHarness(DeveloperAgent, config_path=str(temp_config_file({
-            "workspace_root": str(tmp_path / "workspaces"), **settings,
+            "host_workspace_root": str(tmp_path / "workspaces"), **settings,
         })))
         source, _ = local_repos
         registered = await harness.call("dev_repos_register", {
@@ -170,6 +171,71 @@ async def test_workspace_rejects_path_and_git_metadata_escape(harness_factory, t
 
 
 @pytest.mark.asyncio
+async def test_dev_repo_registration_requires_checkout_root(harness_factory, local_repos, tmp_path):
+    harness = await harness_factory()
+    source, bare = local_repos
+    nested = source / "nested"
+    nested.mkdir()
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for path in (Path("/"), bare, plain, nested, tmp_path / "missing"):
+        result = await harness.call("dev_repos_register", {
+            "project": "sample", "repo_path": str(path),
+        })
+        assert "error" in result, (path, result)
+    registered = await harness.call("dev_repos_get", {"project": "sample"})
+    assert registered["repo"]["repo_path"] == str(source.resolve())
+
+
+@pytest.mark.asyncio
+async def test_git_skills_refuse_bare_repository_planted_in_workspace(harness_factory):
+    harness = await harness_factory()
+    entry = await create(harness)
+    for path, content in (
+        ("nested/HEAD", "ref: refs/heads/main\n"),
+        ("nested/config", "[core]\n\tbare = true\n"),
+        ("nested/refs/.keep", ""),
+        ("nested/objects/.keep", ""),
+    ):
+        result = await harness.call("workspace_write", {
+            "workspace": entry["workspace"], "path": path, "content": content,
+        })
+        assert "error" not in result
+    bare = str(Path(entry["path"]) / "nested")
+    for skill, args in (
+        ("git_fetch", {}), ("git_pull", {}), ("git_push", {"branch": "feat/test"}),
+        ("git_status", {}), ("create_session_checkpoint", {}),
+        ("resume_session_checkpoint", {"checkpoint": {"head_sha": entry["head"]}}),
+    ):
+        assert await harness.call(skill, {"cwd": bare, **args}) == {"error": "cwd_not_allowed"}
+
+
+@pytest.mark.asyncio
+async def test_act_rejects_local_config(harness_factory):
+    harness = await harness_factory(workspace_checks={"act": [sys.executable, "-c", "print('ran')"]})
+    entry = await create(harness)
+    workspace = entry["workspace"]
+    root = Path(entry["path"])
+    (root / ".actrc").write_text("existing args\n")
+    (root / "alias").symlink_to(".actrc")
+    for path in (".actrc", "nested/.actrc", "alias"):
+        result = await harness.call("workspace_write", {
+            "workspace": workspace, "path": path, "content": "new",
+        })
+        assert ".actrc" in result["error"]
+        result = await harness.call("workspace_patch", {
+            "workspace": workspace, "path": path, "old": "existing args", "new": "new",
+        })
+        assert ".actrc" in result["error"]
+    assert (root / ".actrc").read_text() == "existing args\n"
+    result = await harness.call("workspace_run", {"workspace": workspace, "check": "act"})
+    assert ".actrc" in result["error"]
+    (root / ".actrc").unlink()
+    result = await harness.call("workspace_run", {"workspace": workspace, "check": "act"})
+    assert result["output_tail"] == "ran\n"
+
+
+@pytest.mark.asyncio
 async def test_workspace_check_commands_are_allowlisted(harness_factory, tmp_path, monkeypatch):
     harness = await harness_factory()
     entry = await create(harness)
@@ -221,6 +287,33 @@ async def test_workspace_check_timeout_and_output_tail(harness_factory):
     slow = await harness.call("workspace_run", {**args, "check": "slow"})
     assert slow["passed"] is False and slow["timed_out"] is True
     assert slow["output_tail"] == "started\n"
+
+
+@pytest.mark.asyncio
+async def test_check_timeout_is_bounded_despite_detached_stdout(harness_factory, tmp_path):
+    pidfile = tmp_path / "detached.pid"
+    command = (
+        "import pathlib, subprocess, sys, time;"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'],"
+        " start_new_session=True);"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid));"
+        "print('started', flush=True); time.sleep(30)"
+    )
+    harness = await harness_factory(workspace_check_timeout_s=1, workspace_checks={
+        "detach": [sys.executable, "-c", command, str(pidfile)],
+    })
+    entry = await create(harness)
+    try:
+        result = await harness.call("workspace_run", {"workspace": entry["workspace"], "check": "detach"})
+        assert result["timed_out"] is True
+        assert result["output_tail"] == "started\n"
+        assert result["duration_s"] < 4
+    finally:
+        if pidfile.exists():
+            try:
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 @pytest.mark.asyncio
