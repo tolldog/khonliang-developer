@@ -138,7 +138,8 @@ summary and a reference.
 Git skills, `review_staged_diff`, and session checkpoints require `cwd` inside
 a registered source repo or a verified linked worktree under the host
 workspace root; other locations return `cwd_not_allowed`. Git invoked from
-a host worktree disables hooks, filesystem monitors, and system Git config.
+a host worktree disables hooks, filesystem monitors, configured filter
+drivers, and system/global Git config.
 `git_commit` requires `allow_main=true` on main or master.
 
 ### Command tiers
@@ -158,9 +159,14 @@ a host worktree disables hooks, filesystem monitors, and system Git config.
 - `git_show`: one lowercase 7–40 digit hexadecimal commit ID or `HEAD~N`.
 - `ruff_check`, `compileall`: optional workspace-relative paths; defaults to the worktree.
 
-Use `workspace_run(workspace, check="pytest"|"act", extra_args=[])` for
-tier 1. Pytest accepts relative paths or node IDs, `-x`, and `-k <expression>`;
-act accepts `-j <job>`. `run_tests` applies the same pytest argument schema
+Use `workspace_run(workspace, check="venv_setup")` to prepare a fresh
+worktree before running `pytest`. This systemd-only check creates `.venv`
+and installs the project in editable mode with the `test` extra. It needs
+outbound network access in the runner catalog. To use another extra, pass
+`extra_args=["name"]` with a name matching `[a-z0-9_-]+`.
+
+For other tier 1 checks, pytest accepts relative paths or node IDs, `-x`,
+and `-k <expression>`; act accepts `-j <job>`. `run_tests` applies the same pytest argument schema
 and returns a digest. With `systemd`, pass `workspace=<workspace ID>` if the
 configured `project.repo` is not already a linked worktree under
 `host_workspace_root`. The runner catalog sets execution timeouts;

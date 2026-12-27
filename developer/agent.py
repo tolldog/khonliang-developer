@@ -96,13 +96,14 @@ _WORKSPACE_SKILLS = {
             "description": "Command-specific arguments; see developer_guide",
         },
     }),
-    "run": ("Run a tier 1 check (by default pytest or act) using the configured backend. "
+    "run": ("Run a tier 1 check (pytest, act, or sandboxed venv_setup) using the configured backend. "
             "For MCP, set mcp_timeout above the check timeout (e.g. 960s for the default).", {
         "workspace": _WORKSPACE_ID,
         "check": {"type": "string", "required": True},
         "extra_args": {
             "type": "array", "items": {"type": "string"},
-            "description": "pytest: -x, -k <expression>, relative paths; act: -j <job>",
+            "description": "pytest: -x, -k <expression>, relative paths; act: -j <job>; "
+                           "venv_setup: optional extras name (default test)",
         },
     }),
     "status": ("Get Git status, branch, and ahead/behind for a host worktree", {

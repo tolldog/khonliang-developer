@@ -22,7 +22,9 @@ switch on the specific cause without parsing messages.
 from __future__ import annotations
 
 import logging
-import os.path
+import os
+import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -170,6 +172,37 @@ _STAGE_CLI_FLAG_TOKENS: frozenset[str] = frozenset({
 })
 
 
+def workspace_git_config(
+    executable: str, root: Path, gitdir: Path,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Disable hooks, global config, and drivers selectable by .gitattributes."""
+    env = {
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0",
+    }
+    config = {
+        "safe.directory": str(root), "safe.bareRepository": "explicit",
+        "core.hooksPath": os.devnull, "core.fsmonitor": "false",
+    }
+    try:
+        filters = subprocess.run(
+            [executable, "-c", f"safe.directory={root}", "-c", "safe.bareRepository=explicit",
+             f"--git-dir={gitdir}", f"--work-tree={root}",
+             "config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process|required)$"],
+            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitGuardError("could not read Git filter configuration") from exc
+    if filters.returncode not in (0, 1):
+        raise GitGuardError("could not read Git filter configuration")
+    for key in os.fsdecode(filters.stdout).split("\0"):
+        if "=" in key:
+            raise GitGuardError("Git filter configuration cannot be safely overridden")
+        if key:
+            config[key] = "false" if key.endswith(".required") else ""
+    return env, config
+
+
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
@@ -266,20 +299,26 @@ class GitClient:
                 workspace_root, gitdir = self._workspace
                 if repo_root != workspace_root or Path(repo.git_dir).resolve() != gitdir:
                     raise GitGuardError("cwd_not_allowed")
-            repo.git.update_environment(
-                GIT_CONFIG_COUNT="2",
-                GIT_CONFIG_KEY_0="safe.directory",
-                GIT_CONFIG_VALUE_0=str(repo_root),
-                GIT_CONFIG_KEY_1="safe.bareRepository",
-                GIT_CONFIG_VALUE_1="explicit",
-            )
-            if self._workspace is not None:
+                executable = repo.git.GIT_PYTHON_GIT_EXECUTABLE
+                if not Path(executable).is_absolute():
+                    executable = shutil.which(executable)
+                    if executable is None:
+                        raise GitGuardError("Git executable is unavailable")
+                env, config = workspace_git_config(executable, workspace_root, gitdir)
+                env.update(GIT_DIR=str(gitdir), GIT_WORK_TREE=str(workspace_root),
+                           GIT_CONFIG_COUNT=str(len(config)),
+                           GIT_CONFIG_PARAMETERS="'safe.bareRepository=explicit'")
+                for index, (key, value) in enumerate(config.items()):
+                    env[f"GIT_CONFIG_KEY_{index}"] = key
+                    env[f"GIT_CONFIG_VALUE_{index}"] = value
+                repo.git.update_environment(**env)
+            else:
                 repo.git.update_environment(
-                    GIT_CONFIG_COUNT="4",
-                    GIT_CONFIG_KEY_2="core.hooksPath", GIT_CONFIG_VALUE_2=os.devnull,
-                    GIT_CONFIG_KEY_3="core.fsmonitor", GIT_CONFIG_VALUE_3="false",
-                    GIT_CONFIG_NOSYSTEM="1", GIT_PAGER="cat", GIT_TERMINAL_PROMPT="0",
-                    GIT_DIR=str(gitdir), GIT_WORK_TREE=str(workspace_root),
+                    GIT_CONFIG_COUNT="2",
+                    GIT_CONFIG_KEY_0="safe.directory",
+                    GIT_CONFIG_VALUE_0=str(repo_root),
+                    GIT_CONFIG_KEY_1="safe.bareRepository",
+                    GIT_CONFIG_VALUE_1="explicit",
                 )
             self._repo = repo
         return self._repo

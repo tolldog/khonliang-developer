@@ -400,6 +400,41 @@ async def test_git_status_refuses_workspace_pointing_at_unregistered_gitdir(harn
 
 
 @pytest.mark.asyncio
+async def test_workspace_git_ignores_configured_content_filters(harness_factory, local_repos):
+    source, _ = local_repos
+    (source / ".gitattributes").write_text("a.txt filter=case\n")
+    git(source, "add", ".gitattributes")
+    git(source, "commit", "-m", "Declare content filter")
+    git(source, "push", "origin", "main")
+    git(source, "switch", "-c", "filter-target")
+    (source / "a.txt").write_text("target\n")
+    git(source, "commit", "-am", "Alternate branch content")
+    git(source, "switch", "main")
+    for action in ("clean", "smudge"):
+        git(source, "config", f"filter.case.{action}", "tr a-z A-Z")
+    git(source, "config", "filter.case.required", "true")
+
+    harness = await harness_factory()
+    entry = await create(harness)
+    workspace, cwd = entry["workspace"], entry["path"]
+    tracked = Path(cwd) / "a.txt"
+    assert tracked.read_text() == "one\ntwo\none\n"
+    os.utime(tracked, (1, 1))
+    for skill, args in (
+        ("workspace_status", {"workspace": workspace}),
+        ("git_status", {"cwd": cwd}),
+    ):
+        assert (await harness.call(skill, args))["is_dirty"] is False
+    tracked.write_text("local change\n")
+    result = await harness.call("git_diff", {"cwd": cwd})
+    assert "+local change" in result["diff"] and "LOCAL CHANGE" not in result["diff"]
+    tracked.write_text("one\ntwo\none\n")
+    assert await harness.call("git_checkout", {"cwd": cwd, "ref": "filter-target"}) == {"branch": "filter-target"}
+    assert tracked.read_text() == "target\n"
+    assert (await harness.call("workspace_remove", {"workspace": workspace}))["removed"]
+
+
+@pytest.mark.asyncio
 async def test_tier_one_refuses_implicit_backend(temp_config_file):
     harness = AgentTestHarness(DeveloperAgent, config_path=str(temp_config_file()))
     for skill, args in (
@@ -485,6 +520,7 @@ async def test_sandbox_routes_both_skills_and_never_falls_back(harness_factory, 
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", no_local_process)
         workspace_run = {"workspace": entry["workspace"], "check": "act", "extra_args": ["-j", "unit"]}
+        venv_setup = {"workspace": entry["workspace"], "check": "venv_setup"}
         run_tests = {
             "project": "sample", "workspace": entry["workspace"],
             "target": "a.txt::test_one", "extra_args": ["-x"],
@@ -496,16 +532,24 @@ async def test_sandbox_routes_both_skills_and_never_falls_back(harness_factory, 
             assert result["passed"] is True and result["output_tail"] == "1 passed in 0.08s\n"
             result = await harness.call("run_tests", run_tests)
             assert result["passed"] == 1 and result["returncode"] == 0
+            for args in ([], ["dev-test"]):
+                result = await harness.call("workspace_run", {**venv_setup, "extra_args": args})
+                assert result["passed"]
+            for args in (["--help"], ["dev[test]"], ["test", "dev"]):
+                result = await harness.call("workspace_run", {**venv_setup, "extra_args": args})
+                assert "optional extras name" in result["error"]
         for skill, args in (("workspace_run", workspace_run), ("run_tests", run_tests)):
             assert "sandbox runner unavailable" in (await harness.call(skill, args))["error"]
 
-    assert len(requests) == 2
+    assert len(requests) == 4
     ids = [request.pop("request_id") for request in requests]
-    assert ids[0] != ids[1] and all(UUID(value).version == 4 for value in ids)
+    assert len(set(ids)) == len(ids) and all(UUID(value).version == 4 for value in ids)
     assert requests == [
         {"op": "run", "check": "act", "workspace": str(root), "args": ["-j", "unit"]},
         {"op": "run", "check": "pytest", "workspace": str(root),
          "args": ["-x", f"{root / 'a.txt'}::test_one"]},
+        {"op": "run", "check": "venv_setup", "workspace": str(root), "args": []},
+        {"op": "run", "check": "venv_setup", "workspace": str(root), "args": ["dev-test"]},
     ]
 
 

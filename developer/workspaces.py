@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote
 from uuid import uuid4
 
-from developer.git_client import GitClient, GitGuardError
+from developer.git_client import GitClient, GitGuardError, workspace_git_config
 
 if TYPE_CHECKING:
     from developer.config import Config
@@ -35,11 +35,7 @@ _REPO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _ACT_JOB = re.compile(r"[a-zA-Z0-9_-]+")
 _GIT_REV = re.compile(r"(?:[0-9a-f]{7,40}|HEAD~[0-9]{1,9})")
 _GIT_COMMANDS = {"git_status", "git_diff", "git_log", "git_show"}
-_GIT_FLAGS = (
-    "-c", "safe.bareRepository=explicit",
-    "-c", "core.hooksPath=/dev/null",
-    "-c", "core.fsmonitor=false",
-)
+_VENV_EXTRA = re.compile(r"[a-z0-9_-]+")
 _SANDBOX_REPLY_LIMIT = 256 * 1024
 _LOCAL_WARNING_LOCK = Lock()
 _warned_local = False
@@ -140,13 +136,17 @@ def _write_text(path: Path, data: bytes) -> None:
 
 
 def _git(path: Path, *args: str, optional: bool = False) -> str | None:
-    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0",
-           "GIT_CEILING_DIRECTORIES": str(path.parent)}
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+    executable = shutil.which("git", path=_command_env()["PATH"])
+    if executable is None:
+        raise WorkspaceError("Git executable is unavailable")
+    gitdir = _gitdir(path)
+    hardened_env, config = workspace_git_config(executable, path, gitdir)
+    env = {**os.environ, **hardened_env, "GIT_CEILING_DIRECTORIES": str(path.parent)}
+    for key in ("GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
         env.pop(key, None)
     try:
         result = subprocess.run(
-            ["git", "-c", f"safe.directory={path}", *_GIT_FLAGS, *args],
+            [executable, *_git_config_args(config), f"--git-dir={gitdir}", f"--work-tree={path}", *args],
             cwd=path, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
         )
     except subprocess.TimeoutExpired:
@@ -493,6 +493,8 @@ class Workspaces:
             assert self.config.sandbox_socket is not None
             return await sandbox_check(self.config.sandbox_socket, check=check, workspace=root,
                                        args=extra, timeout_s=timeout)
+        if check == "venv_setup":
+            raise WorkspaceError("venv_setup requires check_backend=systemd")
         warn_unisolated_checks()
         command, env = await asyncio.to_thread(self._prepare_check, root, check, extra)
         return await _capture_command(root, command, env, timeout)
@@ -570,28 +572,16 @@ async def _capture_command(root: Path, command: list[str], env: dict[str, str], 
     }
 
 
+def _git_config_args(config: dict[str, str]) -> list[str]:
+    return [part for key, value in config.items() for part in ("-c", f"{key}={value}")]
+
+
 def _readonly_git(executable: str, root: Path, gitdir: Path, command: tuple[str, ...],
                   env: dict[str, str]) -> list[str]:
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_PAGER="cat", GIT_CONFIG_GLOBAL=os.devnull,
-               GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
-    prefix = [executable, *_GIT_FLAGS, "--no-pager", "--literal-pathspecs",
+    hardened_env, config = workspace_git_config(executable, root, gitdir)
+    env.update(hardened_env, GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
+    prefix = [executable, *_git_config_args(config), "--no-pager", "--literal-pathspecs",
               f"--git-dir={gitdir}", f"--work-tree={root}"]
-    # Status/diff may clean a working-tree file selected by .gitattributes.
-    # Disable the source repo's configured drivers rather than running them.
-    try:
-        filters = subprocess.run(
-            [*prefix, "config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|required)$"],
-            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
-        )
-    except subprocess.TimeoutExpired:
-        raise WorkspaceError("git filter configuration lookup timed out") from None
-    if filters.returncode not in (0, 1):
-        raise WorkspaceError("could not read Git filter configuration")
-    for key in os.fsdecode(filters.stdout).split("\0"):
-        if "=" in key:
-            raise WorkspaceError("Git filter configuration cannot be safely overridden")
-        if key:
-            prefix.extend(("-c", key + ("=false" if key.endswith(".required") else "=")))
     if not command:
         raise WorkspaceError("canned Git commands require an operation")
     operation, *fixed = command
@@ -635,6 +625,10 @@ def check_args(root: Path, check: str, args: list[str]) -> list[str]:
     if (check == "act" and len(args) == 2 and args[0] == "-j"
             and not args[1].startswith("-") and _ACT_JOB.fullmatch(args[1])):
         return args
+    if check == "venv_setup":
+        if len(args) == 1 and _VENV_EXTRA.fullmatch(args[0]):
+            return args
+        raise WorkspaceError("venv_setup accepts one optional extras name matching [a-z0-9_-]+")
     if check != "pytest":
         raise WorkspaceError(f"extra_args not allowed for {check!r}" + (" (except -j <job>)" if check == "act" else ""))
     checked = []

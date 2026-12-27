@@ -47,6 +47,9 @@ check_backend: none
 # check_backend: systemd
 # sandbox_socket: /run/khonliang-sandbox/runner.sock
 # The operator's sandbox catalog is authoritative when a socket is set.
+# Its example checks are pytest, act, and venv_setup. Enable outbound
+# network for venv_setup: it creates .venv and installs the project with
+# the test extra (or a caller-selected extras name).
 # This local catalog applies only to workspace_run with the none backend.
 # Fixed argv only; {workspace_python} prefers the worktree venv.
 workspace_checks:
