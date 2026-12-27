@@ -818,6 +818,58 @@ class GithubClient:
         login = getattr(resp.parsed_data, "login", None)
         return str(login) if login else ""
 
+    # -- repository settings (read-only; fr_khonliang-developer_e1666c62) --
+
+    async def get_repo(self, repo: str) -> dict:
+        """Return the raw repository JSON for ``owner/name``.
+
+        Raw dict rather than githubkit's parsed model: the merge-policy
+        fields (``allow_squash_merge`` etc.) are only present when the
+        token has push/admin access, and absent keys must stay
+        distinguishable from ``False`` for the repo_init audit.
+        """
+        owner, name = self._split_repo(repo)
+        try:
+            resp = await self._client().rest.repos.async_get(owner=owner, repo=name)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            raise classify_github_error(e, f"get_repo({repo})") from e
+        return self._json_object(resp, f"get_repo({repo})")
+
+    async def get_branch_protection(self, repo: str, branch: str) -> Optional[dict]:
+        """Return the raw branch-protection JSON, or ``None`` when unprotected.
+
+        ``None`` only for GitHub's explicit ``"Branch not protected"``
+        404. Any other 404 (repo/branch hidden, token lacking the
+        Administration permission) raises :class:`GithubNotFoundError`,
+        since it does not prove the branch is unprotected.
+        """
+        owner, name = self._split_repo(repo)
+        try:
+            resp = await self._client().rest.repos.async_get_branch_protection(
+                owner=owner, repo=name, branch=branch,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            err = classify_github_error(e, f"get_branch_protection({repo}, {branch})")
+            body = str(getattr(getattr(e, "response", None), "text", "") or "")
+            if isinstance(err, GithubNotFoundError) and "branch not protected" in body.lower():
+                return None
+            raise err from e
+        return self._json_object(resp, f"get_branch_protection({repo}, {branch})")
+
+    @staticmethod
+    def _json_object(resp: Any, context: str) -> dict:
+        try:
+            data = resp.json()
+        except Exception as e:
+            raise GithubClientError(f"{context}: invalid JSON response: {e}") from e
+        if not isinstance(data, dict):
+            raise GithubClientError(f"{context}: expected a JSON object")
+        return data
+
     # -- helpers --
 
     @staticmethod

@@ -653,6 +653,27 @@ class DeveloperAgent(BaseAgent):
                   "Look up a project by slug. Returns null when missing.",
                   {"slug": {"type": "string", "required": True}},
                   since="0.19.0"),
+            # Read-only reconcile audit — first slice of repo_init
+            # (fr_khonliang-developer_e1666c62). Reports which canonical
+            # repo defaults are present/missing; mutates nothing.
+            Skill("repo_init_audit",
+                  "Read-only audit of an existing GitHub repo + clean local clone "
+                  "against the canonical khonliang repo defaults (branch protection, "
+                  "squash-only, bus webhook, project registration, Copilot CODEOWNERS, "
+                  "README/.gitignore). Refuses when the local tree differs from HEAD.",
+                  {"remote_url": {"type": "string", "required": True,
+                                  "description": "https://github.com/<owner>/<repo> (SSH remotes accepted)"},
+                   "local_dir": {"type": "string", "required": True,
+                                 "description": "absolute path to a clone of remote_url; must match HEAD"},
+                   "template": {"type": "string", "default": "python",
+                                "description": "python | docs | go | empty"},
+                   "project_slug": {"type": "string", "default": "khonliang"},
+                   "default_branch": {"type": "string", "default": "main"},
+                   "install_webhook": {"type": "boolean", "default": True},
+                   "enforce_pr_workflow": {"type": "boolean", "default": True},
+                   "register_project": {"type": "boolean", "default": True},
+                   "enable_copilot_review": {"type": "boolean", "default": True}},
+                  since="0.26.0"),
             # Pre-push reviewer orchestration (fr_developer_6ecd0c01).
             # Owns the "capture raw diff → route to reviewer" plumbing so
             # callers can't short-cut by handing the reviewer a description
@@ -1684,6 +1705,61 @@ class DeveloperAgent(BaseAgent):
         if project is None:
             return {"project": None}
         return {"project": project.to_dict()}
+
+    @handler("repo_init_audit")
+    async def handle_repo_init_audit(self, args):
+        """Read-only reconcile audit (fr_khonliang-developer_e1666c62).
+
+        GitHub reads go through :meth:`_github_client`; the webhook check
+        calls the bus ``/v1/webhooks/manage/audit`` route. Nothing is
+        written anywhere.
+        """
+        from developer.repo_init import RepoInitError, audit_repo
+
+        remote_url = str(args.get("remote_url") or "").strip()
+        local_dir = str(args.get("local_dir") or "").strip()
+        if not remote_url or not local_dir:
+            return {"error": "remote_url and local_dir are required"}
+        try:
+            return await audit_repo(
+                remote_url=remote_url,
+                local_dir=local_dir,
+                github=self._github_client(),
+                webhook_audit=self._bus_webhook_audit,
+                projects=self.pipeline.projects,
+                project_slug=str(args.get("project_slug") or "khonliang").strip(),
+                default_branch=str(args.get("default_branch") or "main").strip(),
+                template=str(args.get("template") or "python").strip().lower(),
+                install_webhook=_bool_arg(args, "install_webhook", default=True),
+                enforce_pr_workflow=_bool_arg(args, "enforce_pr_workflow", default=True),
+                register_project=_bool_arg(args, "register_project", default=True),
+                enable_copilot_review=_bool_arg(args, "enable_copilot_review", default=True),
+            )
+        except RepoInitError as e:
+            return {"error": str(e)}
+
+    async def _bus_webhook_audit(self, repo: str) -> dict:
+        """POST the bus's read-only webhook audit route for ``repo``.
+
+        FastAPI errors arrive as ``{"detail": ...}`` with a non-2xx code;
+        any non-2xx is normalized to ``{"error": ...}`` so
+        :func:`audit_repo` reports the check as ``unknown`` rather than
+        trusting the body.
+        """
+        response = await self._http.post(
+            f"{self.bus_url.rstrip('/')}/v1/webhooks/manage/audit",
+            json={"repo": repo},
+        )
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not 200 <= response.status_code < 300:
+            detail = body.get("detail") if isinstance(body, dict) else None
+            return {"error": f"HTTP {response.status_code}: {detail or 'bus error'}"}
+        if not isinstance(body, dict):
+            return {"error": f"HTTP {response.status_code}: non-JSON-object response"}
+        return body
 
     # ------------------------------------------------------------------
     # Pre-push review orchestration (fr_developer_6ecd0c01)
