@@ -22,7 +22,9 @@ switch on the specific cause without parsing messages.
 from __future__ import annotations
 
 import logging
-import os.path
+import os
+import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -170,6 +172,38 @@ _STAGE_CLI_FLAG_TOKENS: frozenset[str] = frozenset({
 })
 
 
+def workspace_git_config(
+    executable: str, root: Path, gitdir: Path,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Disable hooks and attribute-selected drivers while retaining operator Git config."""
+    # Discover filters using the same global config that workspace commands
+    # use for credentials and URL rewriting.
+    env = {key: os.environ[key] for key in ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL")
+           if key in os.environ}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_PAGER="cat", GIT_TERMINAL_PROMPT="0")
+    config = {
+        "safe.directory": str(root), "safe.bareRepository": "explicit",
+        "core.hooksPath": os.devnull, "core.fsmonitor": "false",
+    }
+    try:
+        filters = subprocess.run(
+            [executable, "-c", f"safe.directory={root}", "-c", "safe.bareRepository=explicit",
+             f"--git-dir={gitdir}", f"--work-tree={root}",
+             "config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process|required)$"],
+            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitGuardError("could not read Git filter configuration") from exc
+    if filters.returncode not in (0, 1):
+        raise GitGuardError("could not read Git filter configuration")
+    for key in os.fsdecode(filters.stdout).split("\0"):
+        if "=" in key:
+            raise GitGuardError("Git filter configuration cannot be safely overridden")
+        if key:
+            config[key] = "false" if key.endswith(".required") else ""
+    return env, config
+
+
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
@@ -186,7 +220,11 @@ class GitClient:
     don't need to know GitPython's object model.
     """
 
-    def __init__(self, cwd: str | Path, *, allowed_roots: Iterable[Path] | None = None):
+    def __init__(self, cwd: str | Path, *, allowed_roots: Iterable[Path] | None = None,
+                 validated_workspace: tuple[Path, Path] | None = None):
+        # Set only after the workspace service has checked the gitfile and
+        # verified the gitdir against the registered source repository.
+        self._workspace = validated_workspace
         self._allowed_roots = (
             tuple(path.resolve() for path in allowed_roots)
             if allowed_roots is not None else None
@@ -258,13 +296,31 @@ class GitClient:
             repo_root = Path(repo.working_tree_dir or repo.git_dir).resolve()
             # A cwd inside the boundary must not discover a Git repo above it.
             self._require_allowed(repo_root)
-            repo.git.update_environment(
-                GIT_CONFIG_COUNT="2",
-                GIT_CONFIG_KEY_0="safe.directory",
-                GIT_CONFIG_VALUE_0=str(repo_root),
-                GIT_CONFIG_KEY_1="safe.bareRepository",
-                GIT_CONFIG_VALUE_1="explicit",
-            )
+            if self._workspace is not None:
+                workspace_root, gitdir = self._workspace
+                if repo_root != workspace_root or Path(repo.git_dir).resolve() != gitdir:
+                    raise GitGuardError("cwd_not_allowed")
+                executable = repo.git.GIT_PYTHON_GIT_EXECUTABLE
+                if not Path(executable).is_absolute():
+                    executable = shutil.which(executable)
+                    if executable is None:
+                        raise GitGuardError("Git executable is unavailable")
+                env, config = workspace_git_config(executable, workspace_root, gitdir)
+                env.update(GIT_DIR=str(gitdir), GIT_WORK_TREE=str(workspace_root),
+                           GIT_CONFIG_COUNT=str(len(config)),
+                           GIT_CONFIG_PARAMETERS="'safe.bareRepository=explicit'")
+                for index, (key, value) in enumerate(config.items()):
+                    env[f"GIT_CONFIG_KEY_{index}"] = key
+                    env[f"GIT_CONFIG_VALUE_{index}"] = value
+                repo.git.update_environment(**env)
+            else:
+                repo.git.update_environment(
+                    GIT_CONFIG_COUNT="2",
+                    GIT_CONFIG_KEY_0="safe.directory",
+                    GIT_CONFIG_VALUE_0=str(repo_root),
+                    GIT_CONFIG_KEY_1="safe.bareRepository",
+                    GIT_CONFIG_VALUE_1="explicit",
+                )
             self._repo = repo
         return self._repo
 
@@ -506,6 +562,8 @@ class GitClient:
                 args = [ref_a]
             else:
                 args = [f"{ref_a}..{ref_b}"]
+            if self._workspace is not None:
+                args[:0] = ["--no-ext-diff", "--no-textconv"]
             if paths:
                 args.append("--")
                 args.extend(paths)
@@ -522,7 +580,8 @@ class GitClient:
         """
         repo = self._get_repo()
         try:
-            return repo.git.diff("--cached")
+            options = ("--no-ext-diff", "--no-textconv") if self._workspace is not None else ()
+            return repo.git.diff("--cached", *options)
         except Exception as e:
             raise GitClientError(f"diff --cached failed: {e}") from e
 
@@ -765,7 +824,9 @@ class GitClient:
                 # If an author override is supplied, use GitPython's Actor
                 # object rather than mutating os.environ (which would leak
                 # into unrelated operations in a long-running agent).
-                commit_kwargs: dict[str, Any] = {}
+                # GitPython runs index.commit hooks itself, rather than
+                # honoring the Git CLI's core.hooksPath override.
+                commit_kwargs: dict[str, Any] = {"skip_hooks": True} if self._workspace is not None else {}
                 if author:
                     from git import Actor
                     name = author.split("<")[0].strip() or "Unknown"

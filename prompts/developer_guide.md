@@ -126,22 +126,53 @@ summary and a reference.
 2. Call `workspace_create(repo, branch, base="main")` and keep both its
    workspace ID and absolute path.
 3. Use `workspace_read`, `workspace_list_files`, `workspace_patch`, and
-   `workspace_write` with the workspace ID. For checks, call
-   `workspace_run(workspace, check="act")` and set the MCP timeout above the
-   server check timeout (900 seconds by default).
+   `workspace_write` with the workspace ID. Use `workspace_command` for
+   inspection and static checks; use `workspace_run(workspace, check="act")`
+   for CI checks. Set the MCP timeout above the configured runner timeout
+   plus transport overhead (e.g. 960s for a 900s check).
 4. Pass the absolute workspace path as `cwd` to `git_pr_commit_push`, then
    call `maybe_update_pr` from the clean worktree. Set `set_upstream=true` on
    the first push. Use `workspace_status` and `workspace_remove` to inspect
    and clean up the worktree.
 
 Git skills, `review_staged_diff`, and session checkpoints require `cwd` inside
-a registered repo or the host workspace root; other locations return
-`cwd_not_allowed`. `git_commit` requires `allow_main=true` on main or master.
+a registered source repo or a verified linked worktree under the host
+workspace root; other locations return `cwd_not_allowed`. Git invoked from
+a host worktree disables hooks, filesystem monitors, configured filter
+drivers, and system Git config. Global credential helpers and URL rewrites
+remain available.
+`git_commit` requires `allow_main=true` on main or master.
 
-**Trust boundary:** `workspace_run` (pytest and act) executes repo-defined
-code with the `khonliang` user's privileges and access to its credentials.
-These MCP skills grant shell-level access as `khonliang`; they are not a
-sandbox. Only trusted clients and repositories should use them.
+### Command tiers
+
+| Tier / backend | Use | Boundary |
+| --- | --- | --- |
+| 0 / `workspace_command` | Canned Git inspection, Ruff checks, and bytecode compilation | Validated arguments; the defaults do not execute repository code. Commands run locally, not in a sandbox. |
+| 1 / `systemd` | `workspace_run` or `run_tests` for checks that execute repository code | The runner isolates filesystem writes, processes, and loopback/Unix sockets, and limits resources and runtime. Outbound Internet may be allowed by the check catalog. |
+| 1 / `none` | Explicit compatibility mode, without a runner socket | Minimal environment and timeout only. Repository code still has the agent account's filesystem and network access. Use only with trusted callers and repositories. |
+| 2 / gateway | Everything not in tiers 0 or 1 | Submit a gateway `shell_exec` plan for approval. Approved commands run as the operator account without the tier 1 sandbox. |
+
+`workspace_command(workspace, command, args=[])` accepts:
+
+- `git_status`, `ruff_format_check`: no arguments.
+- `git_diff`: no arguments, `["--stat"]`, `["--cached"]`, or one relative path.
+- `git_log`: no arguments or `["-n", "N"]` with a positive integer.
+- `git_show`: one lowercase 7–40 digit hexadecimal commit ID or `HEAD~N`.
+- `ruff_check`, `compileall`: optional workspace-relative paths; defaults to the worktree.
+
+Use `workspace_run(workspace, check="venv_setup")` to prepare a fresh
+worktree before running `pytest`. This systemd-only check creates `.venv`
+and installs the project in editable mode with the `test` extra. It needs
+outbound network access in the runner catalog. To use another extra, pass
+`extra_args=["name"]` with a name matching `[a-z0-9][a-z0-9_-]*`.
+
+For other tier 1 checks, pytest accepts relative paths or node IDs, `-x`,
+and `-k <expression>`; act accepts `-j <job>`. `run_tests` applies the same pytest argument schema
+and returns a digest. With `systemd`, pass `workspace=<workspace ID>` if the
+configured `project.repo` is not already a linked worktree under
+`host_workspace_root`. The runner catalog sets execution timeouts;
+`run_tests(timeout_s=...)` only changes the local compatibility timeout.
+A configured runner that is unavailable never triggers local execution.
 
 ## PR Review Iteration Loop
 
@@ -250,17 +281,31 @@ Launch developer with an absolute config path:
 - `db_path` — developer's own SQLite file.
 - `workspace_root` — parent directory for local repos; not a Git allowlist.
 - `host_workspace_root` — absolute worktree directory, owned and writable by
-  the developer agent user (default `/opt/khonliang/workspaces`).
-- `workspace_checks` / `workspace_check_timeout_s` — operator-defined check
-  commands (default `pytest` and `act`) and the check timeout in seconds.
+  the developer agent user (default `~/.local/share/khonliang/workspaces`).
+- `workspace_commands` — operator-defined tier 0 argv catalog. Use absolute
+  paths to trusted executables outside workspaces that never execute
+  repository code. Defaults use `/usr/bin/git`, `/usr/bin/python3`, and
+  a Ruff executable found outside workspaces at config load.
+- `workspace_commands_enabled` / `workspace_checks_enabled` — independently
+  enable tier 0 and tier 1 (both enabled by default).
+- `check_backend` / `sandbox_socket` — select `systemd` with an absolute
+  socket path, or `none` without a socket. Without an explicit backend, tier 1
+  is unavailable unless the config has the legacy `workspace_checks` key
+  and no `sandbox_socket` key; only that legacy configuration selects `none`.
+  Unisolated execution logs a one-time warning.
+- `workspace_checks` — local `workspace_run` argv catalog (default `pytest`
+  and `act`). The runner's own catalog applies in systemd mode.
+- `workspace_check_timeout_s` — local workspace command/check timeout; in
+  systemd mode, developer allows this much time plus transport overhead for
+  the runner's reply. Set it at least as high as the runner's longest check.
 - `projects` — repo and spec directory paths.
 - `models` — model names reserved for evaluation and review workflows.
 - `bus` — bus endpoint used by the native agent and researcher client.
 - `researcher_mcp` — compatibility connection block for direct MCP paths.
 
-Relative paths other than `host_workspace_root` are resolved against the config
-file directory. The pipeline refuses to start if stores point at a database
-other than developer's configured database.
+Relative paths other than `host_workspace_root` and `sandbox_socket` are
+resolved against the config file directory. The pipeline refuses to start
+if stores point at a database other than developer's configured database.
 
 ## Context Economy
 

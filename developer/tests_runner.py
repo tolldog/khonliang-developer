@@ -9,8 +9,8 @@ The project-wide default is to prefer Python SDK / module APIs over shelling
 out. This module deliberately uses subprocess because each target project
 has its own venv, and Python cannot load two different venvs into one
 process. Running pytest in-process would couple developer's interpreter
-to every project under test. The subprocess boundary is the isolation we
-need here.
+to every project under test. Use the sandbox runner in production; the
+local compatibility mode is not an isolation boundary.
 
 Future improvement: swap the stdout-regex parser for JUnit XML output
 (``--junitxml=<tmpfile>``) so the data path is structured even though we
@@ -33,6 +33,8 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from developer.workspaces import check_args, pytest_target, sandbox_check, warn_unisolated_checks
 
 
 # ---------------------------------------------------------------------------
@@ -107,6 +109,8 @@ async def run_pytest(
     timeout_s: float = DEFAULT_TIMEOUT_SECONDS,
     extra_args: list[str] | None = None,
     python_exe: str | None = None,
+    sandbox_socket: Path | None = None,
+    sandbox_timeout_s: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> RunResult:
     """Run pytest in ``cwd`` and return a parsed :class:`RunResult`.
 
@@ -118,7 +122,26 @@ async def run_pytest(
     Never uses bare ``"python"`` from PATH — that's non-deterministic
     and undermines per-project venv isolation.
     """
-    cwd_path = Path(cwd)
+    cwd_path = Path(cwd).resolve()
+    extra = check_args(cwd_path, "pytest", [] if extra_args is None else extra_args)
+    if target != "":
+        extra.append(pytest_target(cwd_path, target))
+
+    if sandbox_socket is not None:
+        reply = await sandbox_check(sandbox_socket, check="pytest", workspace=cwd_path,
+                                    args=extra, timeout_s=sandbox_timeout_s)
+        raw = reply["output_tail"]
+        timed_out = reply["timed_out"]
+        result = _parse_pytest_output(raw) if not timed_out else RunResult([], "", -1, 0.0)
+        result.command = ["pytest", *extra]
+        result.cwd = str(cwd_path)
+        result.returncode = reply["exit_code"] if reply["exit_code"] is not None else -1
+        result.elapsed_s = reply["duration_s"]
+        result.timed_out = timed_out
+        result.raw_output = raw
+        return result
+
+    warn_unisolated_checks()
     if python_exe is None:
         python_exe = _resolve_python_exe(cwd_path)
 
@@ -129,11 +152,10 @@ async def run_pytest(
         "--tb=short",
         "--no-header",
         "-q",
+        *extra,
     ]
-    if extra_args:
-        cmd.extend(extra_args)
-    if target:
-        cmd.append(target)
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
+    env["PYTHONUNBUFFERED"] = "1"
 
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -144,7 +166,7 @@ async def run_pytest(
             cwd=str(cwd_path),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+            env=env,
         )
     except FileNotFoundError as e:
         return RunResult(

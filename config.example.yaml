@@ -4,7 +4,7 @@
 # The actual config.yaml is git-ignored because it contains absolute,
 # machine-specific paths. Only this example template is committed.
 #
-# Relative paths (except host_workspace_root) are resolved against this file's
+# Relative paths (except host_workspace_root and sandbox_socket) are resolved against this file's
 # directory at load time. Architectural isolation:
 # `db_path` MUST point at developer's own SQLite file. The pipeline
 # refuses to start if any store opens a different DB.
@@ -18,17 +18,40 @@ catalog_db_path: data/developer_catalog.db
 # Parent directory for local repos (not a Git skill allowlist).
 workspace_root: /path/to/dev
 # Dedicated absolute directory for linked worktrees, owned and writable by
-# the developer agent user. Git skills, including review_staged_diff, require
-# cwd inside this directory or inside a registered non-bare developer repo.
+# the developer agent user. Defaults to ~/.local/share/khonliang/workspaces
+# when omitted. Git skills, including review_staged_diff, require cwd inside
+# this directory or inside a registered non-bare developer repo.
 # git_commit requires allow_main=true on main or master.
 host_workspace_root: /opt/khonliang/workspaces
-# Operator-only command allowlist; replaces the defaults when set.
-# Fixed argument lists, with no shell. {workspace_python} uses the worktree
-# venv if present, otherwise python3 from PATH.
-# SECURITY: workspace_run (including pytest and act) executes repo-defined
-# code with the khonliang user's privileges and access to its credentials.
-# These MCP skills grant shell-level access as khonliang, not a sandbox.
-# Expose them only to trusted clients and register only trusted repositories.
+# Tier 0: fixed operator-owned argv, never commands that execute repo code.
+# Setting this map replaces the defaults. Only built-in names accept caller
+# arguments, and each has a fixed schema (see developer_guide).
+workspace_commands_enabled: true
+# Defaults use /usr/bin/git and /usr/bin/python3 and resolve Ruff at config
+# load. Explicit catalogs must use absolute executables outside workspaces.
+# workspace_commands:
+#   git_status: ["/usr/bin/git", "status", "--short", "--branch"]
+#   git_diff: ["/usr/bin/git", "diff"]
+#   git_log: ["/usr/bin/git", "log", "--oneline"]
+#   git_show: ["/usr/bin/git", "show"]
+#   ruff_check: ["/absolute/path/to/ruff", "check", "--isolated", "--no-cache"]
+#   ruff_format_check: ["/absolute/path/to/ruff", "format", "--check", "--isolated", "--no-cache"]
+#   compileall: ["/usr/bin/python3", "-I", "-m", "compileall", "-q"]
+
+# Tier 1: use systemd with a socket once the runner is available. Explicit
+# none runs checks without isolation and logs a warning; only use it with
+# trusted clients and repos. Without a backend, checks are refused unless
+# only the legacy workspace_checks catalog (with no socket) is configured.
+workspace_checks_enabled: true
+check_backend: none
+# check_backend: systemd
+# sandbox_socket: /run/khonliang-sandbox/runner.sock
+# The operator's sandbox catalog is authoritative when a socket is set.
+# Its example checks are pytest, act, and venv_setup. Enable outbound
+# network for venv_setup: it creates .venv and installs the project with
+# the test extra (or a caller-selected extras name).
+# This local catalog applies only to workspace_run with the none backend.
+# Fixed argv only; {workspace_python} prefers the worktree venv.
 workspace_checks:
   pytest: ["{workspace_python}", "-m", "pytest", "-q"]
   act: ["act-pretest", "-j", "test"]

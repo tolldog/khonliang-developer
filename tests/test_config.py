@@ -63,7 +63,7 @@ def test_load_resolves_relative_paths_against_config_dir(tmp_path, monkeypatch):
 
 def test_workspace_config_defaults(temp_config_file):
     config = Config.load(temp_config_file())
-    assert config.host_workspace_root == Path("/opt/khonliang/workspaces")
+    assert config.host_workspace_root == (Path.home() / ".local/share/khonliang/workspaces").resolve()
     assert config.workspace_checks == {
         "pytest": ("{workspace_python}", "-m", "pytest", "-q"),
         "act": ("act-pretest", "-j", "test"),
@@ -71,11 +71,26 @@ def test_workspace_config_defaults(temp_config_file):
     assert config.workspace_check_timeout_s == 900
 
 
+def test_legacy_workspace_catalog_selects_none_only_without_socket(temp_config_file):
+    overrides = {"workspace_checks": {"pytest": ["pytest", "-q"]}}
+    assert Config.load(temp_config_file(overrides)).check_backend == "none"
+    overrides["sandbox_socket"] = "/run/sandbox.sock"
+    assert Config.load(temp_config_file(overrides)).check_backend is None
+
+
 @pytest.mark.parametrize(("overrides", "key"), [
     ({"host_workspace_root": "../workspaces"}, "host_workspace_root"),
     ({"workspace_checks": {"lint": "echo not-an-argv"}}, "workspace_checks"),
     ({"workspace_checks": {"lint": ["./workspace-script"]}}, "workspace_checks"),
     ({"workspace_check_timeout_s": True}, "workspace_check_timeout_s"),
+    ({"workspace_commands": {"lint": ["./workspace-script"]}}, "workspace_commands"),
+    ({"workspace_commands_enabled": "false"}, "workspace_commands_enabled"),
+    ({"workspace_checks_enabled": 1}, "workspace_checks_enabled"),
+    ({"sandbox_socket": "sandbox.sock"}, "sandbox_socket"),
+    ({"workspace_commands": {"lint": ["ruff", "check"]}}, "workspace_commands"),
+    ({"check_backend": "bogus"}, "check_backend"),
+    ({"check_backend": "systemd"}, "sandbox_socket"),
+    ({"check_backend": "none", "sandbox_socket": "/run/sandbox.sock"}, "sandbox_socket"),
 ])
 def test_invalid_workspace_config_is_rejected(temp_config_file, overrides, key):
     with pytest.raises(ConfigError, match=key):
