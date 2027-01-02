@@ -4057,7 +4057,7 @@ def test_main_install_dispatches_through_subclass(monkeypatch):
 
     captured = {}
 
-    def fake_do_install(self):
+    def fake_do_install(self, _headers):
         captured["agent"] = self
 
     monkeypatch.setattr(BaseAgent, "_do_install", fake_do_install)
