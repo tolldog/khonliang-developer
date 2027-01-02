@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -31,6 +32,8 @@ from khonliang_bus import (
     WelcomeEntryPoint,
     handler,
 )
+from khonliang_bus.edge import EdgeConfig
+from khonliang_bus.store_client import StoreClient, StoreError
 
 from developer import fr_drafting
 from developer import integration_scan
@@ -380,6 +383,8 @@ class DeveloperAgent(BaseAgent):
         return out
 
     def __init__(self, **kwargs):
+        if kwargs.get("edge") is None:
+            kwargs["edge"] = EdgeConfig(mode=os.environ.get("KHONLIANG_EDGE_MODE", "warn"))
         super().__init__(**kwargs)
         self._pipeline = None  # lazy init
         self._catalog_skills = None  # lazy init — see `catalog_skills` property
@@ -5242,41 +5247,26 @@ class DeveloperAgent(BaseAgent):
 
         raw = result.raw_output
         try:
-            resp = await self.request(
-                agent_type="store",
-                operation="artifact_create",
-                args={
-                    "kind": "pytest_output",
-                    "title": title[:200],
-                    "content": raw,
-                    "content_type": "text/plain",
-                    "producer": getattr(self, "agent_id", "developer"),
-                    "metadata": {
-                        "project": project,
-                        "target": target,
-                        "passed": result.passed,
-                        "failed": result.failed,
-                        "errors": result.errors,
-                        "timed_out": result.timed_out,
-                        "raw_chars": len(raw),
-                        "exceeds_read_cap": len(raw) > _STORE_READ_CAP_CHARS,
-                    },
+            artifact = await StoreClient(self, timeout=2.0).artifact_create(
+                kind="pytest_output",
+                title=title[:200],
+                content=raw,
+                producer=self.agent_id,
+                metadata={
+                    "project": project,
+                    "target": target,
+                    "passed": result.passed,
+                    "failed": result.failed,
+                    "errors": result.errors,
+                    "timed_out": result.timed_out,
+                    "raw_chars": len(raw),
+                    "exceeds_read_cap": len(raw) > _STORE_READ_CAP_CHARS,
                 },
-                timeout=2.0,
             )
-        except Exception as exc:  # bus unreachable / transport error
-            logger.warning(
-                "run_tests: pytest_output artifact persistence skipped "
-                "(store unreachable): %s", exc,
-            )
+        except StoreError as exc:
+            logger.warning("run_tests: pytest_output artifact persistence failed: %s", exc)
             return None
-        payload = _unwrap(resp)
-        if not isinstance(payload, dict) or "error" in payload:
-            logger.warning(
-                "run_tests: pytest_output artifact persistence failed: %s", payload,
-            )
-            return None
-        return payload.get("id") or (payload.get("artifact") or {}).get("id")
+        return artifact["id"]
 
     # -- tracking infrastructure (Phase 1: CRUD-only) --
     #

@@ -4057,7 +4057,7 @@ def test_main_install_dispatches_through_subclass(monkeypatch):
 
     captured = {}
 
-    def fake_do_install(self):
+    def fake_do_install(self, _headers):
         captured["agent"] = self
 
     monkeypatch.setattr(BaseAgent, "_do_install", fake_do_install)
@@ -5450,8 +5450,16 @@ def _fake_run_result(*, raw_output="collected 1 item\n1 passed in 0.01s\n",
 
 
 @pytest.mark.asyncio
-async def test_run_tests_persists_pytest_output_as_store_artifact(harness, monkeypatch):
+async def test_run_tests_persists_pytest_output_as_store_artifact(harness, monkeypatch, tmp_path):
+    import json
+
+    import httpx
+
     from developer import tests_runner
+
+    credential = tmp_path / "origin"
+    credential.write_text("test-origin-credential\n")
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", str(credential))
 
     fake_result = _fake_run_result()
 
@@ -5462,13 +5470,17 @@ async def test_run_tests_persists_pytest_output_as_store_artifact(harness, monke
 
     captured = {}
 
-    async def mock_request(**kwargs):
-        captured.update(kwargs)
-        assert kwargs["agent_type"] == "store"
-        assert kwargs["operation"] == "artifact_create"
-        return {"result": {"id": "art_abc123"}}
+    async def handle_request(_transport, request):
+        assert request.headers["Authorization"] == "Bearer test-origin-credential"
+        assert request.url.path == "/v1/request"
+        captured.update(json.loads(request.content))
+        assert captured["agent_id"] == "store-primary"
+        assert captured["operation"] == "artifact_create"
+        return httpx.Response(200, json={"result": {
+            "id": "art_abc123", "sha256": "test-digest", "size_bytes": len(fake_result.raw_output),
+        }})
 
-    harness.agent.request = mock_request
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_request)
     result = await harness.call("run_tests", {"project": "developer"})
 
     assert result["artifact_id"] == "art_abc123"
@@ -5492,6 +5504,28 @@ async def test_run_tests_persists_pytest_output_as_store_artifact(harness, monke
 
 
 @pytest.mark.asyncio
+async def test_store_persistence_refuses_to_dial_without_credential(monkeypatch):
+    import httpx
+
+    from developer.agent import DeveloperAgent
+
+    monkeypatch.setenv("KHONLIANG_EDGE_MODE", "enforce")
+    monkeypatch.delenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", raising=False)
+    agent = DeveloperAgent(agent_id="developer-test", bus_url="http://localhost:8788")
+
+    async def unexpected_request(_transport, _request):
+        pytest.fail("Store request reached the transport without a credential")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", unexpected_request)
+    try:
+        assert await agent._persist_run_tests_artifact(
+            project="developer", cwd=".", target="", result=_fake_run_result(), sandboxed=True,
+        ) is None
+    finally:
+        await agent._http.aclose()
+
+
+@pytest.mark.asyncio
 async def test_run_tests_flags_exceeds_read_cap_for_large_output(harness, monkeypatch):
     from developer import tests_runner
 
@@ -5507,7 +5541,7 @@ async def test_run_tests_flags_exceeds_read_cap_for_large_output(harness, monkey
 
     async def mock_request(**kwargs):
         captured.update(kwargs)
-        return {"result": {"id": "art_big"}}
+        return {"result": {"id": "art_big", "sha256": "test-digest", "size_bytes": len(big_output)}}
 
     harness.agent.request = mock_request
     result = await harness.call("run_tests", {"project": "developer"})

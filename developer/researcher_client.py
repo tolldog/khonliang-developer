@@ -12,10 +12,14 @@ results so local-only tools still work.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+from khonliang_bus import bus_request_fields
+from khonliang_bus.discovery import async_http_client
+from khonliang_bus.edge import EdgeAuthError, EdgeConfig
 
 logger = logging.getLogger(__name__)
 
@@ -58,18 +62,22 @@ class ResearcherClient:
     def __init__(self, bus_url: str, researcher_id: str = "researcher-primary"):
         self.bus_url = bus_url.rstrip("/")
         self.researcher_id = researcher_id
-        self._http = httpx.AsyncClient(timeout=30.0)
+        self._http = async_http_client(
+            self.bus_url, timeout=30.0,
+            edge=EdgeConfig(mode=os.environ.get("KHONLIANG_EDGE_MODE", "warn")),
+        )
 
     async def _request(self, operation: str, args: dict[str, Any] | None = None) -> dict:
         """Send a request to the researcher agent via the bus."""
         try:
             r = await self._http.post(
-                f"{self.bus_url}/v1/request",
+                "/v1/request",
                 json={
                     "agent_id": self.researcher_id,
                     "operation": operation,
                     "args": args or {},
                     "timeout": 30,
+                    **bus_request_fields(),
                 },
             )
             r.raise_for_status()
@@ -78,7 +86,10 @@ class ResearcherClient:
                 logger.warning("Researcher request %s failed: %s", operation, data["error"])
                 return {}
             return data.get("result", {})
-        except Exception as e:
+        except EdgeAuthError as e:
+            logger.warning("Bus authorization failed for %s: %s", operation, e)
+            return {}
+        except (httpx.HTTPError, ValueError) as e:
             logger.warning("Bus unreachable for %s: %s", operation, e)
             return {}
 
